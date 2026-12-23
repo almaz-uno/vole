@@ -111,6 +111,7 @@ type textJob struct {
 	lang          string
 	byClick       bool
 	translateMode bool
+	streaming     bool // true when produced by a live streaming ASR backend (passes VOLE_PP_STREAMING=1)
 	epoch         uint64
 }
 
@@ -944,7 +945,14 @@ func (d *Daemon) transcribe(j job) (textJob, bool) {
 	if text != "" {
 		d.setTranscriptIfNotRecording(text, "")
 	}
-	return textJob{text: text, lang: j.lang, byClick: j.byClick, translateMode: translateMode, epoch: epoch}, true
+	return textJob{
+		text:          text,
+		lang:          j.lang,
+		byClick:       j.byClick,
+		translateMode: translateMode,
+		streaming:     j.stream != nil,
+		epoch:         epoch,
+	}, true
 }
 
 // emit post-processes one transcript and injects the result. It runs only on the
@@ -976,14 +984,19 @@ func (d *Daemon) emit(tj textJob) {
 	// The run is cancellable: a tray click aborts it, and in merge mode the next
 	// dictation abandons it in favour of the merged text.
 	ctx, cancel := d.beginCancellable()
+	var env []string
+	if tj.streaming {
+		env = append(env, "VOLE_PP_STREAMING=1")
+	}
 	var improved string
 	postOK := false
 	var postErr error
 	if translateMode {
 		// translate needs the LLM regardless of the post-process toggle
-		improved, postOK, postErr = d.postProcess(ctx, text, []string{"VOLE_PP_TRANSLATE=1"}, true)
+		env = append(env, "VOLE_PP_TRANSLATE=1")
+		improved, postOK, postErr = d.postProcess(ctx, text, env, true)
 	} else {
-		improved, postOK, postErr = d.postProcess(ctx, text, nil, false)
+		improved, postOK, postErr = d.postProcess(ctx, text, env, false)
 	}
 	cancel()
 	d.endCancellable()

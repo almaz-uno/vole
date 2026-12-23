@@ -33,6 +33,9 @@
 #   VOLE_PP_GLOSSARY      glossary path (default ~/.config/vole/glossary.txt)
 #   VOLE_PP_TRANSLATE     "1" = translate the transcript to English (set by vole
 #                         for the dictate-alt shortcut when config translate: true)
+#   VOLE_PP_STREAMING     "1" = transcript came from live streaming ASR whose
+#                         output the user saw while speaking (treats repeated
+#                         words/terms as spoken self-corrections / replacements)
 #
 # Glossary (optional): a plain-text list of domain terms the model must not
 # "correct" away — proper nouns, project names, jargon. Read fresh on every run,
@@ -58,6 +61,10 @@ OLLAMA_TIMEOUT = int(os.environ.get("VOLE_PP_OLLAMA_TIMEOUT", "25"))
 # shortcut: the raw transcript is a clean transcript in the source language
 # (usually Russian) and we translate it to English instead of repairing it.
 TRANSLATE = os.environ.get("VOLE_PP_TRANSLATE", "") == "1"
+# vole sets VOLE_PP_STREAMING=1 when the transcript came from a live streaming
+# ASR backend (the speaker saw the live overlay while talking and may repeat or
+# restate a misheard word/term to correct it mid-dictation).
+STREAMING = os.environ.get("VOLE_PP_STREAMING", "") == "1"
 
 HISTORY_FILE = os.path.expanduser("~/.local/state/vole/history.jsonl")
 GLOSSARY_FILE = os.path.expanduser(
@@ -95,6 +102,17 @@ TRANSLATE_SYSTEM_PROMPT = (
     "not said. Your output must be the English translation and nothing else: no "
     "quotes, no preamble, no explanation, no markdown. If the transcript is "
     "already in English, return it unchanged."
+)
+
+STREAMING_PROMPT_BLOCK = (
+    "\n\nSTREAMING DICTATION — the speaker saw this transcript appear live while "
+    "talking. If a word, technical term, or short phrase is repeated or "
+    "immediately restated in a clearer or corrected form (a spoken "
+    "self-correction after seeing a misrecognition, e.g. repeating a misheard "
+    "term, fixing an ending, or rephrasing a false start), treat the repeat as "
+    "a replacement rather than intentional emphasis: keep ONLY the corrected "
+    "wording and drop the superseded attempt. Preserve genuine stylistic or "
+    "grammatical repetitions."
 )
 
 
@@ -328,6 +346,7 @@ def main():
     # The glossary helps both modes: repair must not "correct" domain terms away,
     # and translate must carry proper nouns across unchanged.
     glossary = glossary_block(*read_glossary())
+    streaming_hint = STREAMING_PROMPT_BLOCK if STREAMING else ""
 
     if TRANSLATE:
         # Translate mode (VOLE_PP_TRANSLATE=1): the raw transcript is a clean
@@ -335,7 +354,9 @@ def main():
         # is passed (it is the wrong language and could leak into the output),
         # and the plausibility length check is skipped — a translation legitimately
         # changes the word count. Fall back to the raw transcript on any failure.
-        result = call_ollama(raw.strip(), [], img_b64, TRANSLATE_SYSTEM_PROMPT + glossary)
+        result = call_ollama(
+            raw.strip(), [], img_b64, TRANSLATE_SYSTEM_PROMPT + streaming_hint + glossary
+        )
         if result is None:
             sys.stdout.write(raw)
             return
@@ -347,7 +368,9 @@ def main():
         return
 
     history = read_history(HISTORY_N)
-    repaired = call_ollama(raw.strip(), history, img_b64, SYSTEM_PROMPT + glossary)
+    repaired = call_ollama(
+        raw.strip(), history, img_b64, SYSTEM_PROMPT + streaming_hint + glossary
+    )
     if repaired is None:
         # network/ollama failure — fall back to raw (vole would also fall back
         # on a non-zero exit, but we want the raw text, not an error)

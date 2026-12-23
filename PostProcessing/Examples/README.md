@@ -41,7 +41,9 @@ each daemon restart.
   dictations from `history.jsonl` for vocabulary/topic context. Useful for short
   phrases that mishear easily. Env knobs: `VOLE_PP_MODEL`, `VOLE_OLLAMA`,
   `VOLE_PP_HISTORY`, `VOLE_PP_NO_SCREEN`, `VOLE_PP_IMG_MAX`,
-  `VOLE_PP_OLLAMA_TIMEOUT`.
+  `VOLE_PP_OLLAMA_TIMEOUT`, `VOLE_PP_TRANSLATE`, `VOLE_PP_STREAMING` (set
+  automatically by vole for streaming ASR so spoken self-corrections collapse
+  into the corrected wording).
 
   **Privacy:** the screenshot of the active window and the transcript are sent to
   the ollama cloud model. Nothing is logged to stdout; stderr gets only short

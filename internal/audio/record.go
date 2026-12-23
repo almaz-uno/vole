@@ -64,6 +64,8 @@ func (r *Recorder) StartStream(onChunk func(pcm16 []byte)) error {
 func (r *Recorder) readLoop(stdout io.ReadCloser, onChunk func(pcm16 []byte)) {
 	defer close(r.done)
 	chunk := make([]byte, 4096)
+	var carry byte
+	hasCarry := false
 	for {
 		n, err := stdout.Read(chunk)
 		if n > 0 {
@@ -77,9 +79,27 @@ func (r *Recorder) readLoop(stdout io.ReadCloser, onChunk func(pcm16 []byte)) {
 			}
 			r.mu.Unlock()
 			if onChunk != nil {
-				cp := make([]byte, n)
-				copy(cp, chunk[:n])
-				onChunk(cp)
+				// Keep every emitted slice 2-byte aligned (whole s16le samples).
+				total := n
+				if hasCarry {
+					total++
+				}
+				aligned := total &^ 1
+				if aligned > 0 {
+					cp := make([]byte, aligned)
+					dst := 0
+					if hasCarry {
+						cp[0] = carry
+						dst = 1
+						hasCarry = false
+					}
+					copy(cp[dst:], chunk[:aligned-dst])
+					onChunk(cp)
+				}
+				if total&1 == 1 {
+					carry = chunk[n-1]
+					hasCarry = true
+				}
 			}
 		}
 		if err != nil {

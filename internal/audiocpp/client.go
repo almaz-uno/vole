@@ -52,6 +52,8 @@ type Engine struct {
 	client     *http.Client
 	ready      chan struct{}
 	readyOnce  sync.Once
+	initMu     sync.Mutex
+	initErr    error
 	cancelInit context.CancelFunc
 
 	proc *managedServer // nil when using an external server
@@ -134,15 +136,40 @@ func (e *Engine) Name() string {
 	return "audiocpp/" + e.cfg.Model
 }
 
-// Ready returns a channel closed once audiocpp_server responds 200 on /health.
+// Ready returns a channel closed once audiocpp_server responds 200 on /health
+// (or startup fails / is canceled — inspect WaitReady for the error).
 func (e *Engine) Ready() <-chan struct{} {
 	return e.ready
+}
+
+// WaitReady blocks until audiocpp_server is ready, startup fails, or ctx is
+// canceled.
+func (e *Engine) WaitReady(ctx context.Context) error {
+	select {
+	case <-e.ready:
+		e.initMu.Lock()
+		err := e.initErr
+		e.initMu.Unlock()
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (e *Engine) markReady(err error) {
+	e.readyOnce.Do(func() {
+		e.initMu.Lock()
+		e.initErr = err
+		e.initMu.Unlock()
+		close(e.ready)
+	})
 }
 
 // Close shuts down the readiness probe, idle HTTP connections, and any managed
 // audiocpp_server subprocess.
 func (e *Engine) Close() {
 	e.cancelInit()
+	e.markReady(context.Canceled)
 	e.client.CloseIdleConnections()
 	if e.proc != nil {
 		e.proc.stop()
@@ -156,6 +183,11 @@ func (e *Engine) waitReady(ctx context.Context) {
 	}
 	t := time.NewTicker(150 * time.Millisecond)
 	defer t.Stop()
+
+	var procDone <-chan struct{}
+	if e.proc != nil {
+		procDone = e.proc.done
+	}
 
 	check := func() bool {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.baseURL+"/health", nil)
@@ -172,16 +204,20 @@ func (e *Engine) waitReady(ctx context.Context) {
 	}
 
 	if check() {
-		e.readyOnce.Do(func() { close(e.ready) })
+		e.markReady(nil)
 		return
 	}
 	for {
 		select {
 		case <-ctx.Done():
+			e.markReady(ctx.Err())
+			return
+		case <-procDone:
+			e.markReady(e.proc.err())
 			return
 		case <-t.C:
 			if check() {
-				e.readyOnce.Do(func() { close(e.ready) })
+				e.markReady(nil)
 				return
 			}
 		}
@@ -210,7 +246,9 @@ func (e *Engine) StartStream(ctx context.Context, opts asr.StreamOpts) (asr.Stre
 	reqPath := "/v1/audio/transcriptions/live?" + q.Encode()
 
 	reqCtx, cancel := context.WithCancel(ctx)
-	conn, hostHdr, err := e.dialLive(reqCtx)
+	dialCtx, dialCancel := context.WithTimeout(reqCtx, 5*time.Second)
+	conn, hostHdr, err := e.dialLive(dialCtx)
+	dialCancel()
 	if err != nil {
 		cancel()
 		return nil, err
@@ -220,17 +258,19 @@ func (e *Engine) StartStream(ctx context.Context, opts asr.StreamOpts) (asr.Stre
 		"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/octet-stream\r\nAccept: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
 		reqPath, hostHdr,
 	)
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	if _, err := io.WriteString(conn, reqHdr); err != nil {
 		_ = conn.Close()
 		cancel()
 		return nil, fmt.Errorf("audiocpp: write request headers: %w", err)
 	}
+	_ = conn.SetWriteDeadline(time.Time{})
 
 	s := &streamSession{
 		ctx:    reqCtx,
 		cancel: cancel,
 		conn:   conn,
-		pcmCh:  make(chan []byte, 64), // ~8s jitter buffer @ 128ms chunks
+		pcmCh:  make(chan []byte, 128), // ~4s jitter buffer @ 30ms parec packets
 		events: make(chan asr.StreamEvent, 16),
 		done:   make(chan struct{}),
 	}
@@ -295,6 +335,8 @@ type streamSession struct {
 
 var _ asr.StreamSession = (*streamSession)(nil)
 
+const streamFlushTimeout = 15 * time.Second
+
 func (s *streamSession) WritePCM(s16le []byte) error {
 	if len(s16le) == 0 {
 		return nil
@@ -304,11 +346,15 @@ func (s *streamSession) WritePCM(s16le []byte) error {
 	if s.isClosed {
 		return errors.New("audiocpp: stream audio already closed")
 	}
+	// Non-blocking send: audio.Recorder.readLoop must never stall on a slow or
+	// dead server, otherwise Recorder.Stop() would deadlock under Daemon.mu.
 	select {
-	case s.pcmCh <- s16le:
-		return nil
 	case <-s.ctx.Done():
 		return s.ctx.Err()
+	case s.pcmCh <- s16le:
+		return nil
+	default:
+		return errors.New("audiocpp: PCM buffer full (server stalled)")
 	}
 }
 
@@ -345,13 +391,16 @@ func (s *streamSession) writeLoop() {
 		case chunk, ok := <-s.pcmCh:
 			if !ok {
 				// Clean HTTP/1.1 chunked EOF -> server flushes tail and sends transcript.text.done.
+				_ = s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 				_, _ = io.WriteString(s.conn, "0\r\n\r\n")
+				_ = s.conn.SetReadDeadline(time.Now().Add(streamFlushTimeout))
 				return
 			}
 			// Frame each PCM block as its own HTTP chunk and write directly to the socket.
 			hdr := fmt.Sprintf("%x\r\n", len(chunk))
 			bufs := net.Buffers{[]byte(hdr), chunk, []byte("\r\n")}
 			if _, err := bufs.WriteTo(s.conn); err != nil {
+				s.cancel()
 				return
 			}
 		case <-s.ctx.Done():
@@ -370,6 +419,7 @@ type ssePayload struct {
 func (s *streamSession) readLoop() {
 	defer close(s.done)
 	defer close(s.events)
+	defer s.cancel()
 	defer s.conn.Close()
 
 	resp, err := http.ReadResponse(bufio.NewReader(s.conn), &http.Request{Method: http.MethodPost})
@@ -396,6 +446,7 @@ func (s *streamSession) readLoop() {
 	var confirmed strings.Builder
 	var finalText string
 	var gotDone bool
+	var sawDoneMarker bool
 
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -407,6 +458,7 @@ func (s *streamSession) readLoop() {
 			continue
 		}
 		if raw == "[DONE]" {
+			sawDoneMarker = true
 			break
 		}
 		var ev ssePayload
@@ -428,7 +480,7 @@ func (s *streamSession) readLoop() {
 			if finalText == "" {
 				finalText = strings.TrimSpace(confirmed.String())
 			}
-			s.emitFinal(asr.StreamEvent{Confirmed: finalText, Final: true})
+			s.emit(asr.StreamEvent{Confirmed: finalText, Final: true})
 		case "error":
 			s.setResult("", fmt.Errorf("audiocpp: stream error: %v", ev.Error))
 			return
@@ -442,10 +494,18 @@ func (s *streamSession) readLoop() {
 		s.setResult("", fmt.Errorf("audiocpp: read SSE: %w", err))
 		return
 	}
+	if s.ctx.Err() != nil {
+		s.setResult("", context.Canceled)
+		return
+	}
+	if !gotDone && !sawDoneMarker {
+		s.setResult("", io.ErrUnexpectedEOF)
+		return
+	}
 	if !gotDone {
 		finalText = strings.TrimSpace(confirmed.String())
 		if finalText != "" {
-			s.emitFinal(asr.StreamEvent{Confirmed: finalText, Final: true})
+			s.emit(asr.StreamEvent{Confirmed: finalText, Final: true})
 		}
 	}
 	s.setResult(finalText, nil)
@@ -455,7 +515,8 @@ func (s *streamSession) emit(ev asr.StreamEvent) {
 	select {
 	case s.events <- ev:
 	default:
-		// UI consumer is behind: drop the oldest stale preview and publish the latest.
+		// UI consumer is behind: drop the oldest stale preview and publish the latest
+		// so readLoop() can never block.
 		select {
 		case <-s.events:
 		default:
@@ -464,13 +525,6 @@ func (s *streamSession) emit(ev asr.StreamEvent) {
 		case s.events <- ev:
 		default:
 		}
-	}
-}
-
-func (s *streamSession) emitFinal(ev asr.StreamEvent) {
-	select {
-	case s.events <- ev:
-	case <-s.ctx.Done():
 	}
 }
 
@@ -499,6 +553,10 @@ func parseEndpoint(raw string) (baseURL, unixSock string, err error) {
 		}
 		return "http://localhost", sock, nil
 	case strings.HasPrefix(raw, "http://"), strings.HasPrefix(raw, "https://"):
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			return "", "", fmt.Errorf("audiocpp: invalid endpoint URL %q", raw)
+		}
 		return strings.TrimRight(raw, "/"), "", nil
 	default:
 		return "", "", fmt.Errorf("audiocpp: unsupported endpoint scheme %q (use http:// or unix:)", raw)

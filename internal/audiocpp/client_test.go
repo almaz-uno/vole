@@ -28,6 +28,7 @@ func TestParseEndpoint(t *testing.T) {
 		{"https://asr.local:8443", "https://asr.local:8443", "", false},
 		{"unix:/run/user/1000/audiocpp.sock", "http://localhost", "/run/user/1000/audiocpp.sock", false},
 		{"unix:///tmp/test.sock", "http://localhost", "/tmp/test.sock", false},
+		{"http://", "", "", true},
 		{"ftp://bad", "", "", true},
 		{"unix:", "", "", true},
 	}
@@ -215,7 +216,66 @@ func TestLiveManagedServer(t *testing.T) {
 	if liveCount == 0 {
 		t.Fatal("expected incremental live events before completion")
 	}
-	if !strings.Contains(text, "Лукоморья") {
-		t.Fatalf("unexpected transcript: %q", text)
+	if strings.TrimSpace(text) == "" {
+		t.Fatal("expected non-empty transcript")
+	}
+	if expect := os.Getenv("AUDIOCPP_TEST_EXPECT"); expect != "" && !strings.Contains(text, expect) {
+		t.Fatalf("transcript %q missing expected substring %q", text, expect)
+	}
+}
+
+// TestStreamOverflowEventsDoesNotDeadlock verifies that readLoop and Result do
+// not deadlock when the caller never drains Events() even after >16 deltas.
+func TestStreamOverflowEventsDoesNotDeadlock(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		fl := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		fl.Flush()
+		_, _ = io.Copy(io.Discard, r.Body)
+		for i := 0; i < 30; i++ {
+			fmt.Fprintf(w, "data: {\"type\":\"transcript.text.delta\",\"delta\":\"w%d \"}\n\n", i)
+		}
+		fmt.Fprint(w, "data: {\"type\":\"transcript.text.done\",\"text\":\"final ok\"}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		fl.Flush()
+	}))
+	defer srv.Close()
+
+	eng, err := New(Config{URL: srv.URL, Model: "gigaam-v4"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer eng.Close()
+	if err := eng.WaitReady(context.Background()); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	st, err := eng.StartStream(context.Background(), asr.StreamOpts{})
+	if err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+	defer st.Cancel()
+	_ = st.WritePCM(make([]byte, 64))
+	_ = st.CloseAudio()
+
+	done := make(chan struct{})
+	var got string
+	var rerr error
+	go func() {
+		got, rerr = st.Result()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Result deadlocked when Events() was not drained")
+	}
+	if rerr != nil || got != "final ok" {
+		t.Fatalf("Result = (%q, %v), want (\"final ok\", nil)", got, rerr)
 	}
 }

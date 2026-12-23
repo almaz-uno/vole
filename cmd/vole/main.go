@@ -125,7 +125,7 @@ func ensureDaemon(sock string) {
 func cmdDownload() {
 	cfg := config.Load()
 	paths := []string{cfg.VAD, cfg.Model}
-	if strings.EqualFold(cfg.ASR.Engine, "audiocpp") || audiocpp.FindServerBin(cfg.ASR.AudioCPP.ServerBin) != "" {
+	if strings.TrimSpace(cfg.ASR.AudioCPP.URL) == "" && audiocpp.FindServerBin(cfg.ASR.AudioCPP.ServerBin) != "" {
 		if cfg.ASR.AudioCPP.ModelPath != "" {
 			paths = append(paths, cfg.ASR.AudioCPP.ModelPath)
 		}
@@ -247,7 +247,7 @@ Commands:
   daemon              resident daemon (model in VRAM)
   start [ru|en|auto]  start recording (lazily spawns the daemon)
   stop                stop, transcribe and inject the text
-  download            download missing models (model + VAD)
+  download            download missing models (whisper, VAD, and GigaAM if installed)
   transcribe <wav>    one-shot transcription of a file (debug)`)
 	os.Exit(1)
 }

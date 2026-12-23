@@ -111,8 +111,8 @@ STREAMING_PROMPT_BLOCK = (
     "self-correction after seeing a misrecognition, e.g. repeating a misheard "
     "term, fixing an ending, or rephrasing a false start), treat the repeat as "
     "a replacement rather than intentional emphasis: keep ONLY the corrected "
-    "wording and drop the superseded attempt. Preserve genuine stylistic or "
-    "grammatical repetitions."
+    "wording and drop the superseded attempt (even when the input is already "
+    "in English). Preserve genuine stylistic or grammatical repetitions."
 )
 
 
@@ -314,22 +314,29 @@ def plausible(repaired, raw, history):
     drifted (then the caller falls back to the raw transcript)."""
     if not repaired or repaired == raw:
         return True
-    # 1) echo guard: any recent dictation (other than the raw itself) appearing
+    # 1) echo guard: any recent dictation that did NOT appear in raw appearing
     #    verbatim in the output means the model copied context instead of
-    #    repairing. Short entries (<4 chars) are too easy to hit by chance.
+    #    repairing. Checking "not in raw" avoids false positives when a speaker
+    #    legitimately repeats or self-corrects to a phrase from recent history.
     r = raw.strip()
+    r_low = r.lower()
+    rep_low = repaired.lower()
     for h in history:
         h = (h or "").strip()
-        if len(h) >= 4 and h != r and h in repaired:
+        h_low = h.lower()
+        if len(h) >= 4 and h_low not in r_low and h_low in rep_low:
             return False
     # 2) length sanity: a repair roughly preserves the word count. Allow some
-    #    slack for punctuation splits / fixed word boundaries, but reject output
-    #    that is many times longer (the "my car" -> multi-sentence regurgitation).
+    #    slack for punctuation splits / fixed word boundaries, and allow
+    #    self-corrections to shorten text, while rejecting extreme expansion or
+    #    catastrophic truncation of long utterances.
     rw = len(r.split())
     pw = len(repaired.split())
     if rw <= 6 and pw > 2 * rw + 2:
         return False
     if pw > 3 * rw + 3:
+        return False
+    if rw >= 12 and pw < max(3, rw // 4):
         return False
     return True
 

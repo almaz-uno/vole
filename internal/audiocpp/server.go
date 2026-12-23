@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -16,18 +17,24 @@ type managedServer struct {
 	cmd      *exec.Cmd
 	unixSock string // non-empty when managed over a unix socket (removed on stop)
 	done     chan struct{}
+
+	mu      sync.Mutex
+	exitErr error
 }
 
 // FindServerBin locates the audiocpp_server executable. When configured is
-// non-empty it is returned as-is; otherwise vole checks:
+// non-empty it is verified to exist and be executable; otherwise vole checks:
 //  1. next to the running vole binary (release tarball layout),
 //  2. ~/.local/bin/audiocpp_server,
 //  3. PATH (exec.LookPath).
 //
-// Returns "" if no binary is found.
+// Returns "" if no executable binary is found.
 func FindServerBin(configured string) string {
 	if configured != "" {
-		return configured
+		if isExecutableFile(configured) {
+			return configured
+		}
+		return ""
 	}
 	if exe, err := os.Executable(); err == nil {
 		if real, err := filepath.EvalSymlinks(exe); err == nil {
@@ -59,7 +66,7 @@ func defaultManagedSocket() string {
 	if rt := os.Getenv("XDG_RUNTIME_DIR"); rt != "" {
 		return filepath.Join(rt, "vole-audiocpp.sock")
 	}
-	return "/tmp/vole-audiocpp.sock"
+	return fmt.Sprintf("/tmp/vole-audiocpp-%d.sock", os.Getuid())
 }
 
 func startManagedServer(cfg Config, unixSock, baseURL string) (*managedServer, error) {
@@ -109,12 +116,25 @@ func startManagedServer(cfg Config, unixSock, baseURL string) (*managedServer, e
 		done:     make(chan struct{}),
 	}
 	go func() {
-		if err := cmd.Wait(); err != nil {
+		err := cmd.Wait()
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "[vole] audiocpp_server exited: %v\n", err)
 		}
+		ms.mu.Lock()
+		ms.exitErr = err
+		ms.mu.Unlock()
 		close(ms.done)
 	}()
 	return ms, nil
+}
+
+func (m *managedServer) err() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.exitErr != nil {
+		return fmt.Errorf("audiocpp_server exited: %w", m.exitErr)
+	}
+	return fmt.Errorf("audiocpp_server exited unexpectedly")
 }
 
 func (m *managedServer) stop() {

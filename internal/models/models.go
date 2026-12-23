@@ -2,6 +2,7 @@
 package models
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -43,6 +44,11 @@ func Exists(path string) bool {
 // nil, is called periodically with bytes done and total (total may be -1 if the
 // server does not report Content-Length). The download is atomic (.part + rename).
 func Ensure(path string, onProgress func(done, total int64)) error {
+	return EnsureContext(context.Background(), path, onProgress)
+}
+
+// EnsureContext is like Ensure but respects ctx cancellation.
+func EnsureContext(ctx context.Context, path string, onProgress func(done, total int64)) error {
 	if Exists(path) {
 		return nil
 	}
@@ -54,7 +60,11 @@ func Ensure(path string, onProgress func(done, total int64)) error {
 		return err
 	}
 
-	resp, err := http.Get(url)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err
 	}

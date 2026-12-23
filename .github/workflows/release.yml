@@ -65,20 +65,29 @@ jobs:
             -ldflags "-X main.version=${GITHUB_REF_NAME}" \
             -o vole ./cmd/vole
 
-      - name: Build audiocpp_server (GigaAM-v4, portable CPU)
+      - name: Build audiocpp_server (GigaAM-v4, x86-64-v3 CPU)
+        env:
+          AUDIOCPP_COMMIT: d7d8dd26f5e9edd43098678ed2e7f88524ee58e5
         run: |
-          git clone --depth=1 --recurse-submodules --shallow-submodules \
-            https://github.com/0xShug0/audio.cpp.git audio.cpp
+          mkdir -p audio.cpp
+          git -C audio.cpp init
+          git -C audio.cpp remote add origin https://github.com/0xShug0/audio.cpp.git
+          git -C audio.cpp fetch --depth=1 origin "$AUDIOCPP_COMMIT"
+          git -C audio.cpp checkout --detach FETCH_HEAD
           cmake -S audio.cpp -B audio.cpp/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DAUDIOCPP_DEPLOYMENT_BUILD=ON \
             -DAUDIOCPP_MODEL_SET=custom \
             -DAUDIOCPP_MODELS=gigaam_asr \
             -DENGINE_ENABLE_VULKAN=OFF \
             -DENGINE_ENABLE_CUDA=OFF \
             -DENGINE_ENABLE_NATIVE_CPU=OFF \
+            -DGGML_SSE42=ON \
+            -DGGML_AVX=ON \
             -DGGML_AVX2=ON \
             -DGGML_FMA=ON \
             -DGGML_F16C=ON \
+            -DGGML_BMI2=OFF \
             -DENGINE_BUILD_TESTS=OFF \
             -DENGINE_BUILD_EXAMPLES=OFF
           cmake --build audio.cpp/build --target audiocpp_server -j"$(nproc)"
@@ -91,6 +100,7 @@ jobs:
           mkdir -p "dist/$name/lib"
           cp vole "dist/$name/"
           cp audio.cpp/build/bin/audiocpp_server "dist/$name/"
+          cp audio.cpp/LICENSE "dist/$name/LICENSE-audiocpp"
           cp README.md config.yaml.example "dist/$name/"
           [ -f LICENSE ] && cp LICENSE "dist/$name/" || true
           # bundle whisper/ggml shared libs; resolve them next to the binary

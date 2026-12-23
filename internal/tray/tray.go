@@ -39,9 +39,14 @@ var (
 
 	badgeFontPaths = []string{
 		"/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+		"/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+		"/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
 		"/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+		"/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
 		"/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+		"/usr/share/fonts/noto/NotoSans-Bold.ttf",
 		"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+		"/usr/share/fonts/TTF/DejaVuSans.ttf",
 	}
 )
 
@@ -130,42 +135,70 @@ func Run(onToggle, onQuit, onTap func(), onHistory func(idx int), historySize in
 
 		// controls first, set off by a separator, so they stay reachable above a
 		// long history list
-		t.mToggle = systray.AddMenuItem("Disable dictation", "Pause/resume push-to-talk")
-		var autoPasteCh <-chan struct{}
+		mToggle := systray.AddMenuItem("Disable dictation", "Pause/resume push-to-talk")
+		var (
+			mAutoPaste    *systray.MenuItem
+			autoPasteCh   <-chan struct{}
+			mPostProcess  *systray.MenuItem
+			postProcessCh <-chan struct{}
+			mEnglishInput *systray.MenuItem
+			englishInCh   <-chan struct{}
+			mMerge        *systray.MenuItem
+			mergeCh       <-chan struct{}
+			mStreaming    *systray.MenuItem
+			streamingCh   <-chan struct{}
+		)
 		if onAutoPaste != nil {
-			t.mAutoPaste = systray.AddMenuItemCheckbox("Auto-paste",
+			mAutoPaste = systray.AddMenuItemCheckbox("Auto-paste",
 				"Paste after dictation (off: only copy to the clipboard)", autoPasteOn)
-			autoPasteCh = t.mAutoPaste.ClickedCh
+			autoPasteCh = mAutoPaste.ClickedCh
 		}
-		var postProcessCh <-chan struct{}
 		if onPostProcess != nil {
-			t.mPostProcess = systray.AddMenuItemCheckbox("Post-process",
+			mPostProcess = systray.AddMenuItemCheckbox("Post-process",
 				"Run a script on each dictation to clean up the transcript", postProcessOn)
-			postProcessCh = t.mPostProcess.ClickedCh
+			postProcessCh = mPostProcess.ClickedCh
 		}
-		var englishInputCh <-chan struct{}
 		if onEnglishInput != nil {
-			t.mEnglishInput = systray.AddMenuItemCheckbox("English input",
+			mEnglishInput = systray.AddMenuItemCheckbox("English input",
 				"Shift-combo: transcribe English speech (off: translate Russian→English)", englishInputOn)
-			englishInputCh = t.mEnglishInput.ClickedCh
+			englishInCh = mEnglishInput.ClickedCh
 		}
-		var mergeCh <-chan struct{}
 		if onMerge != nil {
-			t.mMerge = systray.AddMenuItemCheckbox("Merge dictations",
+			mMerge = systray.AddMenuItemCheckbox("Merge dictations",
 				"Dictating again before the text lands continues it instead of starting a new one", mergeOn)
-			mergeCh = t.mMerge.ClickedCh
+			mergeCh = mMerge.ClickedCh
 		}
-		var streamingCh <-chan struct{}
+		t.mu.Lock()
+		curStreaming := t.streaming
+		t.mu.Unlock()
 		if onStreaming != nil {
-			t.mStreaming = systray.AddMenuItemCheckbox("Streaming (GigaAM)",
-				"On: streaming GigaAM-v4 (CPU, live overlay). Off: offline Whisper (GPU)", streamingOn)
-			streamingCh = t.mStreaming.ClickedCh
+			mStreaming = systray.AddMenuItemCheckbox("Streaming (GigaAM)",
+				"On: streaming GigaAM-v4 (CPU, live overlay). Off: offline Whisper (GPU)", curStreaming)
+			streamingCh = mStreaming.ClickedCh
 		}
 		mQuit := systray.AddMenuItem("Quit", "Stop vole")
+
+		t.mu.Lock()
+		t.mToggle = mToggle
+		t.mAutoPaste = mAutoPaste
+		t.mPostProcess = mPostProcess
+		t.mEnglishInput = mEnglishInput
+		t.mMerge = mMerge
+		t.mStreaming = mStreaming
+		// Re-sync in case SetStreaming ran between reading curStreaming and publishing mStreaming.
+		if t.mStreaming != nil {
+			if t.streaming {
+				t.mStreaming.Check()
+			} else {
+				t.mStreaming.Uncheck()
+			}
+		}
+		t.mu.Unlock()
+
 		go func() {
 			for {
 				select {
-				case <-t.mToggle.ClickedCh:
+				case <-mToggle.ClickedCh:
 					onToggle()
 				case <-autoPasteCh: // nil when omitted: this case never fires
 					if onAutoPaste != nil {
@@ -175,7 +208,7 @@ func Run(onToggle, onQuit, onTap func(), onHistory func(idx int), historySize in
 					if onPostProcess != nil {
 						onPostProcess()
 					}
-				case <-englishInputCh: // nil when omitted: this case never fires
+				case <-englishInCh: // nil when omitted: this case never fires
 					if onEnglishInput != nil {
 						onEnglishInput()
 					}
@@ -258,6 +291,7 @@ func histLabel(text string) string {
 
 // SetEnabled reflects the enabled/disabled state in the icon and menu label.
 func (t *Tray) SetEnabled(enabled bool) {
+	t.mu.Lock()
 	if t.mToggle != nil {
 		if enabled {
 			t.mToggle.SetTitle("Disable dictation")
@@ -266,14 +300,18 @@ func (t *Tray) SetEnabled(enabled bool) {
 		}
 	}
 	if enabled {
-		t.SetState(StateIdle)
+		t.curState = StateIdle
 	} else {
-		t.SetState(StateDisabled)
+		t.curState = StateDisabled
 	}
+	t.applyIconLocked()
+	t.mu.Unlock()
 }
 
 // SetAutoPaste reflects the auto-paste toggle state in the menu checkbox.
 func (t *Tray) SetAutoPaste(on bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.mAutoPaste == nil {
 		return
 	}
@@ -286,6 +324,8 @@ func (t *Tray) SetAutoPaste(on bool) {
 
 // SetPostProcess reflects the post-process toggle state in the menu checkbox.
 func (t *Tray) SetPostProcess(on bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.mPostProcess == nil {
 		return
 	}
@@ -298,6 +338,8 @@ func (t *Tray) SetPostProcess(on bool) {
 
 // SetEnglishInput reflects the English-input toggle state in the menu checkbox.
 func (t *Tray) SetEnglishInput(on bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.mEnglishInput == nil {
 		return
 	}
@@ -310,6 +352,8 @@ func (t *Tray) SetEnglishInput(on bool) {
 
 // SetMerge reflects the merge-dictations toggle state in the menu checkbox.
 func (t *Tray) SetMerge(on bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.mMerge == nil {
 		return
 	}
@@ -324,8 +368,8 @@ func (t *Tray) SetMerge(on bool) {
 // the tray icon badge ('g' for GigaAM streaming, 'w' for Whisper offline).
 func (t *Tray) SetStreaming(on bool) {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.streaming = on
-	t.mu.Unlock()
 	if t.mStreaming != nil {
 		if on {
 			t.mStreaming.Check()
@@ -333,7 +377,7 @@ func (t *Tray) SetStreaming(on bool) {
 			t.mStreaming.Uncheck()
 		}
 	}
-	t.applyIcon()
+	t.applyIconLocked()
 }
 
 // SetTooltip updates the tray tooltip (e.g. download progress).
@@ -350,19 +394,24 @@ func (t *Tray) ResetTooltip() {
 // active engine badge ('w' / 'g').
 func (t *Tray) SetState(s State) {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.curState = s
-	t.mu.Unlock()
-	t.applyIcon()
+	t.applyIconLocked()
 }
 
 func (t *Tray) applyIcon() {
 	t.mu.Lock()
-	s, streaming := t.curState, t.streaming
-	t.mu.Unlock()
-	if streaming {
-		systray.SetIcon(t.iconsG.forState(s))
+	defer t.mu.Unlock()
+	t.applyIconLocked()
+}
+
+// applyIconLocked serializes systray.SetIcon under t.mu so out-of-order calls
+// cannot overwrite a newer state color or w/g badge.
+func (t *Tray) applyIconLocked() {
+	if t.streaming {
+		systray.SetIcon(t.iconsG.forState(t.curState))
 	} else {
-		systray.SetIcon(t.iconsW.forState(s))
+		systray.SetIcon(t.iconsW.forState(t.curState))
 	}
 }
 

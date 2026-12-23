@@ -99,3 +99,34 @@ func TestPutImageStrips_RespectsX11MaxRequestLength(t *testing.T) {
 		}
 	}
 }
+
+func TestLayoutTranscript_MidWordConfirmedPendingStaysTogether(t *testing.T) {
+	// "hello " (60px) + "auto" (40px) + "mobile" (60px) = 160px; maxTextW=110 must
+	// wrap the whole "automobile" onto line 2 instead of splitting "auto" / "mobile".
+	lines, _ := layoutTranscriptMeasure(monoMeasure, "hello auto", "mobile", 110, 3)
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 lines, got %d (%+v)", len(lines), lines)
+	}
+	if got := lineText(lines[0]); got != "hello" {
+		t.Fatalf("line 0 = %q, want %q", got, "hello")
+	}
+	if got := lineText(lines[1]); got != "automobile" {
+		t.Fatalf("line 1 = %q, want %q", got, "automobile")
+	}
+	if len(lines[1].segments) != 2 || lines[1].segments[0].pending || !lines[1].segments[1].pending {
+		t.Fatalf("expected styled confirmed+pending parts on line 1, got %+v", lines[1].segments)
+	}
+}
+
+func TestLayoutTranscript_EllipsisNoDoubleSpace(t *testing.T) {
+	lines, w := layoutTranscriptMeasure(monoMeasure, "one two three four five six", "", 80, 2)
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 lines, got %d", len(lines))
+	}
+	if strings.HasPrefix(lineText(lines[0]), "…  ") {
+		t.Fatalf("ellipsis produced double space: %q", lineText(lines[0]))
+	}
+	if w > 80 {
+		t.Fatalf("width %d exceeded maxTextW 80", w)
+	}
+}

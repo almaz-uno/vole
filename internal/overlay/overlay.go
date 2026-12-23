@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/almaz-uno/vole/internal/platform"
 	"github.com/jezek/xgb"
@@ -87,8 +88,12 @@ var (
 
 	fontPaths = []string{
 		"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+		"/usr/share/fonts/TTF/DejaVuSans.ttf",
+		"/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
 		"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+		"/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
 		"/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+		"/usr/share/fonts/noto/NotoSans-Regular.ttf",
 	}
 )
 
@@ -104,6 +109,7 @@ type Overlay struct {
 	faceSmall        font.Face
 	screenW, screenH int
 	hasRandr         bool // RandR available → center on the monitor under the cursor
+	maxPutBytes      int  // per-strip PutImage cap clamped to X11 server MaximumRequestLength
 
 	showTranscript bool
 	maxCardW       int
@@ -112,6 +118,7 @@ type Overlay struct {
 	// Owned exclusively by loop goroutine.
 	img          *image.NRGBA
 	buf          []byte
+	mapped       bool
 	monX, monY   int
 	monW         int
 	peakW, peakH int // monotonic high-water size for the current dictation
@@ -129,8 +136,10 @@ type Overlay struct {
 	pending   string // mutable streaming tail
 	txDirty   bool   // transcript changed since last layout
 
-	cmd  chan func()
-	quit chan struct{}
+	cmd       chan func()
+	quit      chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 // New connects to the X server and creates a hidden ARGB indicator window with
@@ -190,18 +199,25 @@ func NewWithOptions(opts Options) (*Overlay, error) {
 		maxLn = defaultMaxLine
 	}
 
+	maxPut := maxPutImageBytes
+	if srvMax := int(setup.MaximumRequestLength)*4 - 24; srvMax > 0 && srvMax < maxPut {
+		maxPut = srvMax
+	}
+
 	o := &Overlay{
 		conn: conn, win: win, gc: gc, root: screen.Root, depth: depth,
 		screenW: int(screen.WidthInPixels), screenH: int(screen.HeightInPixels),
 		monW:           int(screen.WidthInPixels),
 		hasRandr:       randr.Init(conn) == nil, // for per-monitor centering on a multi-head X screen
+		maxPutBytes:    maxPut,
 		showTranscript: opts.ShowTranscript,
 		maxCardW:       maxW,
 		maxLines:       maxLn,
 		img:            image.NewNRGBA(image.Rect(0, 0, winW, winH)),
 		buf:            make([]byte, winW*winH*4),
-		cmd:            make(chan func(), 8),
+		cmd:            make(chan func(), 16),
 		quit:           make(chan struct{}),
+		done:           make(chan struct{}),
 	}
 	o.loadFont()
 	go o.loop()
@@ -238,29 +254,49 @@ func (o *Overlay) loadFont() {
 
 func (o *Overlay) loop() {
 	tick := time.NewTicker(framePeriod)
-	defer tick.Stop()
+	defer func() {
+		tick.Stop()
+		// All X11 calls stay on this goroutine (X11/xgb is not thread-safe).
+		xproto.DestroyWindow(o.conn, o.win)
+		o.conn.Close()
+		close(o.done)
+	}()
 	for {
 		select {
 		case f := <-o.cmd:
 			f()
 		case <-tick.C:
+			if !o.mapped {
+				continue
+			}
 			o.mu.Lock()
 			mode, at := o.mode, o.toastAt
+			expired := mode == ModeToast && time.Since(at) >= toastDur
+			if expired {
+				o.mode = ModeHidden
+			}
 			o.mu.Unlock()
 			switch {
+			case expired:
+				o.mapped = false
+				o.peakW, o.peakH = 0, 0
+				o.curLines = nil
+				xproto.UnmapWindow(o.conn, o.win)
 			case mode == ModeHidden:
 				// nothing to draw
-			case mode == ModeToast && time.Since(at) >= toastDur:
-				o.mu.Lock()
-				o.mode = ModeHidden
-				o.mu.Unlock()
-				xproto.UnmapWindow(o.conn, o.win)
 			default:
 				o.draw()
 			}
 		case <-o.quit:
 			return
 		}
+	}
+}
+
+func (o *Overlay) post(fn func()) {
+	select {
+	case o.cmd <- fn:
+	case <-o.quit:
 	}
 }
 
@@ -274,11 +310,20 @@ func (o *Overlay) Show(lang string) {
 	o.pending = ""
 	o.txDirty = false
 	o.mu.Unlock()
-	o.cmd <- func() {
+	o.post(func() {
+		o.mu.Lock()
+		if o.mode == ModeHidden || o.mode == ModeToast || o.mode == ModeDownloading {
+			o.mu.Unlock()
+			return
+		}
+		if o.confirmed != "" || o.pending != "" {
+			o.txDirty = true
+		}
+		o.mu.Unlock()
 		o.peakW, o.peakH = 0, 0
 		o.curLines = nil
 		o.show(winW, winH)
-	}
+	})
 }
 
 // SetTranscript updates the live transcript displayed below the indicator pill.
@@ -317,8 +362,21 @@ func (o *Overlay) ShowDownload(label string) {
 	o.mode = ModeDownloading
 	o.label = label
 	o.progress = 0
+	o.confirmed = ""
+	o.pending = ""
+	o.txDirty = false
 	o.mu.Unlock()
-	o.cmd <- func() { o.show(winW, winH) }
+	o.post(func() {
+		o.mu.Lock()
+		active := o.mode == ModeDownloading
+		o.mu.Unlock()
+		if !active {
+			return
+		}
+		o.peakW, o.peakH = 0, 0
+		o.curLines = nil
+		o.show(winW, winH)
+	})
 }
 
 // SetProgress updates the download progress [0,1].
@@ -338,15 +396,27 @@ func (o *Overlay) SetMode(m Mode) {
 // Toast shows a brief, fading "copied to clipboard" confirmation centered-top.
 // It dismisses itself after toastDur (see loop).
 func (o *Overlay) Toast(text string) {
+	now := time.Now()
 	o.mu.Lock()
 	o.mode = ModeToast
 	o.toastText = text
-	o.toastAt = time.Now()
+	o.toastAt = now
+	o.confirmed = ""
+	o.pending = ""
+	o.txDirty = false
 	o.mu.Unlock()
-	o.cmd <- func() {
+	o.post(func() {
+		o.mu.Lock()
+		active := o.mode == ModeToast && o.toastAt.Equal(now)
+		o.mu.Unlock()
+		if !active {
+			return
+		}
+		o.peakW, o.peakH = 0, 0
+		o.curLines = nil
 		w, h := o.toastSize(text)
 		o.show(w, h)
-	}
+	})
 }
 
 // Hide hides the indicator.
@@ -357,18 +427,21 @@ func (o *Overlay) Hide() {
 	o.pending = ""
 	o.txDirty = false
 	o.mu.Unlock()
-	o.cmd <- func() {
+	o.post(func() {
+		o.mapped = false
 		o.peakW, o.peakH = 0, 0
 		o.curLines = nil
 		xproto.UnmapWindow(o.conn, o.win)
-	}
+	})
 }
 
-// Close hides the window and closes the connection.
+// Close shuts down the loop goroutine (which destroys the X11 window and closes
+// the connection on its own thread) and waits until cleanup finishes.
 func (o *Overlay) Close() {
-	close(o.quit)
-	xproto.DestroyWindow(o.conn, o.win)
-	o.conn.Close()
+	o.closeOnce.Do(func() {
+		close(o.quit)
+		<-o.done
+	})
 }
 
 // show resizes the backing image/window to w×h, centers it near the top of the
@@ -380,6 +453,7 @@ func (o *Overlay) show(w, h int) {
 	xproto.MapWindow(o.conn, o.win)
 	xproto.ConfigureWindow(o.conn, o.win,
 		xproto.ConfigWindowStackMode, []uint32{xproto.StackModeAbove})
+	o.mapped = true
 	o.draw()
 }
 
@@ -453,6 +527,9 @@ func (o *Overlay) toastSize(text string) (int, int) {
 }
 
 func (o *Overlay) draw() {
+	if !o.mapped {
+		return
+	}
 	o.mu.Lock()
 	mode, lang, level, progress, label := o.mode, o.lang, o.level, o.progress, o.label
 	toastText, toastAt := o.toastText, o.toastAt
@@ -462,8 +539,21 @@ func (o *Overlay) draw() {
 	}
 	o.mu.Unlock()
 
-	if txDirty && mode != ModeToast && mode != ModeDownloading && mode != ModeHidden {
-		o.relayoutTranscript(confirmed, pending)
+	if mode == ModeHidden {
+		return
+	}
+
+	var resizeTarget [2]int
+	if txDirty && mode != ModeToast && mode != ModeDownloading {
+		resizeTarget = o.relayoutTranscript(confirmed, pending)
+	} else if mode != ModeToast && mode != ModeDownloading && (o.img.Rect.Dx() < winW || o.img.Rect.Dy() < winH) {
+		// Guard against SetMode(ModeProcessing) arriving while the window is
+		// still sized to a narrower/shorter Toast.
+		resizeTarget = [2]int{winW, winH}
+	}
+
+	if resizeTarget[0] > 0 && resizeTarget[1] > 0 {
+		o.resizeBuf(resizeTarget[0], resizeTarget[1])
 	}
 
 	w, h := o.img.Rect.Dx(), o.img.Rect.Dy()
@@ -500,14 +590,33 @@ func (o *Overlay) draw() {
 		}
 	}
 
-	o.flush()
+	// Render + premultiply BEFORE ConfigureWindow so the resize and the
+	// PutImage strips arrive back-to-back with minimal blank flicker.
+	o.prepareBuf()
+	if resizeTarget[0] > 0 && resizeTarget[1] > 0 {
+		o.configureCentered(resizeTarget[0], resizeTarget[1])
+	}
+	o.flushPrepared()
 }
 
-// relayoutTranscript wraps confirmed+pending into visible lines and resizes the
-// overlay window when the card dimensions change. Within one dictation the size
-// grows monotonically (reset on Show/Hide) so the card never jitters as words
-// arrive; clearing the text shrinks back to the compact pill.
-func (o *Overlay) relayoutTranscript(confirmed, pending string) {
+// configureCentered repositions and resizes the X11 window without reallocating
+// o.img/o.buf (used by draw after rendering into the resized buffer).
+func (o *Overlay) configureCentered(w, h int) {
+	x := o.monX + (o.monW-w)/2
+	if x < o.monX {
+		x = o.monX
+	}
+	y := o.monY + topMargin
+	xproto.ConfigureWindow(o.conn, o.win,
+		xproto.ConfigWindowX|xproto.ConfigWindowY|xproto.ConfigWindowWidth|xproto.ConfigWindowHeight,
+		[]uint32{uint32(x), uint32(y), uint32(w), uint32(h)})
+}
+
+// relayoutTranscript wraps confirmed+pending into visible lines and returns a
+// non-zero (w, h) target when the overlay window needs resizing. Within one
+// dictation the size grows monotonically (reset on Show/Hide) so the card never
+// jitters as words arrive; clearing the text shrinks back to the compact pill.
+func (o *Overlay) relayoutTranscript(confirmed, pending string) [2]int {
 	face := o.faceSmall
 	if face == nil {
 		face = o.face
@@ -516,17 +625,23 @@ func (o *Overlay) relayoutTranscript(confirmed, pending string) {
 		o.curLines = nil
 		o.peakW, o.peakH = 0, 0
 		if o.img.Rect.Dx() != winW || o.img.Rect.Dy() != winH {
-			o.resizeAndCenter(winW, winH)
+			return [2]int{winW, winH}
 		}
-		return
+		return [2]int{}
 	}
 
 	effMaxW := o.maxCardW
-	if o.monW > monitorMargin+cardMinW && effMaxW > o.monW-monitorMargin {
-		effMaxW = o.monW - monitorMargin
+	if o.monW > 0 {
+		limit := o.monW - monitorMargin
+		if limit < winW {
+			limit = o.monW
+		}
+		if effMaxW > limit {
+			effMaxW = limit
+		}
 	}
-	if effMaxW < cardMinW {
-		effMaxW = cardMinW
+	if effMaxW < winW {
+		effMaxW = winW
 	}
 
 	lines, usedW := layoutTranscript(face, confirmed, pending, effMaxW-2*cardPadX, o.maxLines)
@@ -534,13 +649,13 @@ func (o *Overlay) relayoutTranscript(confirmed, pending string) {
 	if len(lines) == 0 {
 		o.peakW, o.peakH = 0, 0
 		if o.img.Rect.Dx() != winW || o.img.Rect.Dy() != winH {
-			o.resizeAndCenter(winW, winH)
+			return [2]int{winW, winH}
 		}
-		return
+		return [2]int{}
 	}
 
 	cardW := usedW + 2*cardPadX
-	if cardW < cardMinW {
+	if cardW < cardMinW && cardMinW <= effMaxW {
 		cardW = cardMinW
 	}
 	if cardW > effMaxW {
@@ -566,8 +681,9 @@ func (o *Overlay) relayoutTranscript(confirmed, pending string) {
 	}
 
 	if o.img.Rect.Dx() != w || o.img.Rect.Dy() != h {
-		o.resizeAndCenter(w, h)
+		return [2]int{w, h}
 	}
+	return [2]int{}
 }
 
 // drawRecording renders the status icon, the VU meter, and the language label
@@ -721,34 +837,40 @@ func layoutTranscriptMeasure(measure func(string) int, confirmed, pending string
 			continue
 		}
 
-		w := measure(tok.text)
+		// Logical word (may span confirmed+pending parts when a BPE token splits a word).
+		w := measureLine(tok.parts, measure)
 		if cur.width > 0 && cur.width+w > maxTextW {
 			// Trim trailing space before wrapping.
 			trimTrailingSpace(&cur, measure)
 			flush()
 		}
 		if w <= maxTextW {
-			appendSeg(tok.text, tok.pending, w)
+			for _, part := range tok.parts {
+				appendSeg(part.text, part.pending, measure(part.text))
+			}
+			cur.width = measureLine(cur.segments, measure)
 			continue
 		}
 
-		// Oversized single token (e.g. a long URL): break by runes.
-		var chunk []rune
-		for _, r := range tok.text {
-			cand := string(append(chunk, r))
-			cw := measure(cand)
-			if len(chunk) > 0 && cur.width+cw > maxTextW {
-				part := string(chunk)
-				appendSeg(part, tok.pending, measure(part))
-				flush()
-				chunk = []rune{r}
-			} else {
-				chunk = append(chunk, r)
+		// Oversized single word (e.g. a long URL): break by runes while preserving styles.
+		for _, part := range tok.parts {
+			var chunk []rune
+			for _, r := range part.text {
+				cand := string(append(chunk, r))
+				cw := measure(cand)
+				if len(chunk) > 0 && cur.width+cw > maxTextW {
+					s := string(chunk)
+					appendSeg(s, part.pending, measure(s))
+					flush()
+					chunk = []rune{r}
+				} else {
+					chunk = append(chunk, r)
+				}
 			}
-		}
-		if len(chunk) > 0 {
-			part := string(chunk)
-			appendSeg(part, tok.pending, measure(part))
+			if len(chunk) > 0 {
+				s := string(chunk)
+				appendSeg(s, part.pending, measure(s))
+			}
 		}
 	}
 	trimTrailingSpace(&cur, measure)
@@ -767,8 +889,9 @@ func layoutTranscriptMeasure(measure func(string) int, confirmed, pending string
 		prefix := "… "
 		pw := measure(prefix)
 		first := &lines[0]
-		// Prepend ellipsis and drop leading runes from the first line if needed
-		// so the combined width stays within maxTextW.
+		// Prepend ellipsis and drop leading runes (plus any exposed leading
+		// spaces) from the first line so width stays within maxTextW without
+		// creating double spaces ("…  word").
 		for first.width+pw > maxTextW && len(first.segments) > 0 {
 			seg := &first.segments[0]
 			rs := []rune(seg.text)
@@ -777,6 +900,7 @@ func layoutTranscriptMeasure(measure func(string) int, confirmed, pending string
 			} else {
 				seg.text = string(rs[1:])
 			}
+			trimLeadingSpace(first, measure)
 			first.width = measureLine(first.segments, measure)
 		}
 		first.segments = append([]styledSeg{{text: prefix, pending: false}}, first.segments...)
@@ -793,28 +917,36 @@ func layoutTranscriptMeasure(measure func(string) int, confirmed, pending string
 }
 
 type styledToken struct {
-	text    string
+	parts   []styledSeg
 	pending bool
 	isSpace bool
 }
 
-// tokenizeStyled splits confirmed and pending into alternating non-space words
-// and collapsed single-space separators, preserving each token's pending flag.
+// tokenizeStyled splits confirmed and pending into alternating logical words
+// and collapsed single-space separators. Adjacent non-space runs across the
+// confirmed/pending boundary stay merged into one logical word so mid-word
+// streaming splits never wrap across two lines.
 func tokenizeStyled(confirmed, pending string) []styledToken {
 	var out []styledToken
 	emitRun := func(s string, isPending bool) {
 		var word []rune
 		flushWord := func() {
-			if len(word) > 0 {
-				out = append(out, styledToken{text: string(word), pending: isPending})
-				word = word[:0]
+			if len(word) == 0 {
+				return
 			}
+			part := styledSeg{text: string(word), pending: isPending}
+			if len(out) > 0 && !out[len(out)-1].isSpace {
+				out[len(out)-1].parts = append(out[len(out)-1].parts, part)
+			} else {
+				out = append(out, styledToken{parts: []styledSeg{part}, pending: isPending})
+			}
+			word = word[:0]
 		}
 		for _, r := range s {
-			if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
+			if unicode.IsSpace(r) {
 				flushWord()
 				if len(out) > 0 && !out[len(out)-1].isSpace {
-					out = append(out, styledToken{text: " ", pending: isPending, isSpace: true})
+					out = append(out, styledToken{pending: isPending, isSpace: true})
 				}
 				continue
 			}
@@ -828,6 +960,22 @@ func tokenizeStyled(confirmed, pending string) []styledToken {
 		out = out[:len(out)-1]
 	}
 	return out
+}
+
+func trimLeadingSpace(ln *styledLine, measure func(string) int) {
+	for len(ln.segments) > 0 {
+		first := &ln.segments[0]
+		trimmed := strings.TrimLeft(first.text, " ")
+		if trimmed == first.text {
+			return
+		}
+		if trimmed == "" {
+			ln.segments = ln.segments[1:]
+		} else {
+			first.text = trimmed
+		}
+		ln.width = measureLine(ln.segments, measure)
+	}
 }
 
 func trimTrailingSpace(ln *styledLine, measure func(string) int) {
@@ -879,20 +1027,22 @@ func (o *Overlay) drawToast(w, h int, text string, fade float64) {
 	dt.DrawString(text)
 }
 
-// drawDownload renders the model name and a progress bar.
+// drawDownload renders the model name (ellipsized to fit) and a progress bar.
 func (o *Overlay) drawDownload(label string, progress float64) {
 	if o.face != nil {
+		pct := fmt.Sprintf("%d%%", int(clamp(progress, 0, 1)*100))
+		pctW := font.MeasureString(o.face, pct).Round()
+		maxLabelW := winW - 28 - pctW - 6
+		text := ellipsize(o.face, "↓ "+label, maxLabelW)
 		d := font.Drawer{
 			Dst: o.img, Src: image.NewUniform(colText), Face: o.face,
 			Dot: fixed.P(14, 19),
 		}
-		d.DrawString("↓ " + label)
+		d.DrawString(text)
 
-		pct := fmt.Sprintf("%d%%", int(clamp(progress, 0, 1)*100))
-		w := font.MeasureString(o.face, pct).Round()
 		dp := font.Drawer{
 			Dst: o.img, Src: image.NewUniform(colText), Face: o.face,
-			Dot: fixed.P(winW-14-w, 19),
+			Dot: fixed.P(winW-14-pctW, 19),
 		}
 		dp.DrawString(pct)
 	}
@@ -904,12 +1054,19 @@ func (o *Overlay) drawDownload(label string, progress float64) {
 	}
 }
 
-// flush: NRGBA → premultiplied BGRA, then PutImage to the window in horizontal
-// strips. xgb's xproto.PutImage encodes request length in a uint16 (max 256 KiB
-// without BIG-REQUESTS), so sending a wide transcript overlay (>262,116 bytes)
-// in one PutImage overflows the wire length and desynchronizes the X11 stream.
-func (o *Overlay) flush() {
-	w, h := o.img.Rect.Dx(), o.img.Rect.Dy()
+func ellipsize(face font.Face, s string, maxW int) string {
+	if maxW <= 0 || font.MeasureString(face, s).Ceil() <= maxW {
+		return s
+	}
+	rs := []rune(s)
+	for len(rs) > 1 && font.MeasureString(face, string(rs)+"…").Ceil() > maxW {
+		rs = rs[:len(rs)-1]
+	}
+	return string(rs) + "…"
+}
+
+// prepareBuf converts o.img (NRGBA) into premultiplied BGRA in o.buf.
+func (o *Overlay) prepareBuf() {
 	src := o.img.Pix
 	for i := 0; i < len(src); i += 4 {
 		r, g, b, a := uint32(src[i]), uint32(src[i+1]), uint32(src[i+2]), uint32(src[i+3])
@@ -918,8 +1075,19 @@ func (o *Overlay) flush() {
 		o.buf[i+2] = byte(r * a / 255) // R
 		o.buf[i+3] = byte(a)           // A
 	}
+}
+
+// flushPrepared sends o.buf to the X11 window in horizontal strips. xgb's
+// xproto.PutImage encodes request length in a uint16 (max 256 KiB without
+// BIG-REQUESTS), so splitting prevents wire-length overflow on wide cards.
+func (o *Overlay) flushPrepared() {
+	w, h := o.img.Rect.Dx(), o.img.Rect.Dy()
 	stride := w * 4
-	for _, st := range putImageStrips(w, h, maxPutImageBytes) {
+	capBytes := o.maxPutBytes
+	if capBytes <= 0 {
+		capBytes = maxPutImageBytes
+	}
+	for _, st := range putImageStrips(w, h, capBytes) {
 		data := o.buf[st.y*stride : (st.y+st.h)*stride]
 		xproto.PutImage(o.conn, xproto.ImageFormatZPixmap, xproto.Drawable(o.win), o.gc,
 			uint16(w), uint16(st.h), 0, int16(st.y), 0, o.depth, data)

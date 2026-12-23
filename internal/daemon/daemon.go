@@ -51,12 +51,16 @@ type Daemon struct {
 
 	englishInput atomic.Bool // English-input runtime toggle (tray checkbox); overrides base/shift language and disables translate-mode while on; resets to cfg.EnglishInput on restart
 
+	runCtx          context.Context     // canceled on SIGINT/SIGTERM or Tray Quit
+	runCancel       context.CancelFunc  // triggers graceful daemon shutdown
+	closing         atomic.Bool         // prevents starting new engines once shutdown begins
 	engineMu        sync.Mutex          // serializes engine load/unload/switch and whisper Transcribe
 	activeEngine    string              // "whisper" or "audiocpp"; guarded by mu
 	engineSwitching atomic.Bool         // true while a runtime engine switch is in progress
 	ctx             *whisper.Context    // batch whisper backend; guarded by engineMu
 	streamEng       asr.StreamingEngine // streaming backend; guarded by mu & engineMu
 	activeStream    asr.StreamSession   // guarded by mu; active streaming session while recording
+	overlayGen      atomic.Uint64       // bumped on Show/Hide/final transcript to drop stale stream previews
 	modelReady      chan struct{}       // guarded by mu; closed once the active engine is ready
 
 	ind       platform.Indicator // overlay (X11) or Nop (Wayland tray-only); never nil
@@ -82,12 +86,14 @@ type Daemon struct {
 	// jobCancel and its epoch goes stale, so it injects nothing. All of it is
 	// cleared once the text is injected — that closes the cycle, so a dictation
 	// started afterwards begins a new text.
-	carryMu   sync.Mutex
-	carry     string
-	carryLang string
-	epoch     uint64             // bumped on every merge; a job with an older epoch is superseded
-	merging   int                // dictations that announced a merge but have not been transcribed yet
-	jobCancel context.CancelFunc // aborts the in-flight job; nil when idle
+	carryMu          sync.Mutex
+	carry            string
+	carryLang        string
+	epoch            uint64             // bumped on every merge; a job with an older epoch is superseded
+	cancelGen        uint64             // bumped on cancelProcessing so an in-flight transcribe drops its result
+	merging          int                // dictations that announced a merge but have not been transcribed yet
+	transcribeStream asr.StreamSession  // active streaming session inside transcribe(); aborted by cancelProcessing
+	jobCancel        context.CancelFunc // aborts the in-flight job; nil when idle
 }
 
 // job is a finished recording handed to the worker: everything the processing
@@ -139,7 +145,18 @@ func Run(version string) error {
 	defer func() { ln.Close(); os.Remove(sock) }()
 
 	initialEngine := normalizeEngine(cfg.ASR.Engine)
-	d := &Daemon{cfg: cfg, rec: &audio.Recorder{}, enabled: true, activeEngine: initialEngine, modelReady: make(chan struct{}), version: version}
+	runCtx, runCancel := context.WithCancel(context.Background())
+	d := &Daemon{
+		cfg:          cfg,
+		rec:          &audio.Recorder{},
+		enabled:      true,
+		runCtx:       runCtx,
+		runCancel:    runCancel,
+		activeEngine: initialEngine,
+		modelReady:   make(chan struct{}),
+		version:      version,
+	}
+	defer runCancel()
 	d.postScript = cfg.PostProcess
 	if cfg.PostProcess != "" {
 		d.postOn.Store(cfg.PostProcessOn)
@@ -189,10 +206,12 @@ func Run(version string) error {
 	if d.canStream() {
 		onStreaming = d.toggleStreamingEngine
 	}
-	d.tr = tray.Run(d.toggleEnabled, func() {
-		d.closeEngines()
-		os.Exit(0)
-	}, d.toggleRecording, d.pasteHistory, cfg.HistorySize, onAutoPaste, cfg.AutoPaste, onPostProcess, d.postOn.Load(), onEnglishInput, d.englishInput.Load(), onMerge, d.merge.Load(), onStreaming, initialEngine == "audiocpp", d.version)
+	shutdown := func() {
+		d.closing.Store(true)
+		d.runCancel()
+		ln.Close()
+	}
+	d.tr = tray.Run(d.toggleEnabled, shutdown, d.toggleRecording, d.pasteHistory, cfg.HistorySize, onAutoPaste, cfg.AutoPaste, onPostProcess, d.postOn.Load(), onEnglishInput, d.englishInput.Load(), onMerge, d.merge.Load(), onStreaming, initialEngine == "audiocpp", d.version)
 	d.hist.OnChange(func(entries []history.Entry) {
 		texts := make([]string, len(entries))
 		for i, e := range entries {
@@ -222,8 +241,11 @@ func Run(version string) error {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 	go func() {
-		<-sigCh
-		ln.Close()
+		select {
+		case <-sigCh:
+			shutdown()
+		case <-runCtx.Done():
+		}
 	}()
 
 	for {
@@ -259,7 +281,10 @@ func (d *Daemon) initEngine() {
 	eng := d.activeEngine
 	ready := d.modelReady
 	d.mu.Unlock()
-	if err := d.loadEngine(eng, ready); err != nil {
+	if err := d.loadEngine(d.runCtx, eng, ready); err != nil {
+		if d.closing.Load() || errors.Is(err, context.Canceled) {
+			return
+		}
 		fmt.Fprintln(os.Stderr, "vole daemon:", err)
 		notify("🎤 vole", "engine startup failed: "+eng)
 		os.Exit(1)
@@ -267,22 +292,29 @@ func (d *Daemon) initEngine() {
 }
 
 // loadEngine initializes the requested ASR backend ("whisper" or "audiocpp")
-// and closes ready once it can accept audio. Serialized by engineMu.
-func (d *Daemon) loadEngine(target string, ready chan struct{}) error {
+// and ALWAYS closes ready on exit so waiters never deadlock on error.
+// Serialized by engineMu.
+func (d *Daemon) loadEngine(ctx context.Context, target string, ready chan struct{}) error {
+	defer close(ready)
 	d.engineMu.Lock()
 	defer d.engineMu.Unlock()
+	if d.closing.Load() || ctx.Err() != nil {
+		return context.Canceled
+	}
 
 	switch target {
 	case "whisper":
-		if err := d.ensureModels(); err != nil {
+		if err := d.ensureModels(ctx); err != nil {
 			return err
 		}
-		ctx, err := whisper.New(d.cfg.Model, true, d.cfg.VAD, d.cfg.VADThreshold)
+		if d.closing.Load() || ctx.Err() != nil {
+			return context.Canceled
+		}
+		wctx, err := whisper.New(d.cfg.Model, true, d.cfg.VAD, d.cfg.VADThreshold)
 		if err != nil {
 			return err
 		}
-		d.ctx = ctx
-		close(ready)
+		d.ctx = wctx
 		fmt.Fprintln(os.Stderr, "[vole] batch ASR ready: whisper (GPU)")
 		notify("🎤 vole", "Whisper (GPU) — ready")
 		return nil
@@ -293,9 +325,12 @@ func (d *Daemon) loadEngine(target string, ready chan struct{}) error {
 			serverBin = audiocpp.FindServerBin("")
 		}
 		if serverBin != "" && ac.ModelPath != "" {
-			if err := d.ensureModelFile(ac.ModelPath); err != nil {
+			if err := d.ensureModelFile(ctx, ac.ModelPath); err != nil {
 				return err
 			}
+		}
+		if d.closing.Load() || ctx.Err() != nil {
+			return context.Canceled
 		}
 		eng, err := audiocpp.New(audiocpp.Config{
 			URL:             ac.URL,
@@ -310,11 +345,16 @@ func (d *Daemon) loadEngine(target string, ready chan struct{}) error {
 		if err != nil {
 			return err
 		}
+		waitCtx, waitCancel := context.WithTimeout(ctx, 30*time.Second)
+		err = eng.WaitReady(waitCtx)
+		waitCancel()
+		if err != nil {
+			eng.Close()
+			return err
+		}
 		d.mu.Lock()
 		d.streamEng = eng
 		d.mu.Unlock()
-		<-eng.Ready()
-		close(ready)
 		fmt.Fprintf(os.Stderr, "[vole] streaming ASR ready: %s\n", eng.Name())
 		notify("🎤 vole", "GigaAM-v4 streaming — ready")
 		return nil
@@ -331,47 +371,49 @@ func (d *Daemon) toggleStreamingEngine() {
 	cur := d.activeEngine
 	d.mu.Unlock()
 	if cur == "audiocpp" {
-		d.requestSwitchEngine("whisper")
+		_ = d.requestSwitchEngine("whisper")
 	} else {
-		d.requestSwitchEngine("audiocpp")
+		_ = d.requestSwitchEngine("audiocpp")
 	}
 }
 
-func (d *Daemon) requestSwitchEngine(target string) {
+func (d *Daemon) requestSwitchEngine(target string) error {
 	target = normalizeEngine(target)
 	if target == "audiocpp" && !d.canStream() {
 		notify("🎤 vole", "GigaAM is not configured in config.yaml")
-		return
+		return fmt.Errorf("audiocpp not configured")
 	}
 	if target != "whisper" && target != "audiocpp" {
-		return
+		return fmt.Errorf("unknown engine %q", target)
 	}
 	if !d.engineSwitching.CompareAndSwap(false, true) {
 		notify("🎤 vole", "engine switch already in progress")
-		return
+		return fmt.Errorf("engine switch already in progress")
 	}
+	d.mu.Lock()
+	if d.recording || d.pending.Load() > 0 {
+		cur := d.activeEngine
+		d.mu.Unlock()
+		d.engineSwitching.Store(false)
+		if d.tr != nil {
+			d.tr.SetStreaming(cur == "audiocpp")
+		}
+		notify("🎤 vole", "wait for the current dictation to finish before switching")
+		return fmt.Errorf("dictation in progress")
+	}
+	if d.activeEngine == target {
+		d.mu.Unlock()
+		d.engineSwitching.Store(false)
+		return nil
+	}
+	prev := d.activeEngine
+	newReady := make(chan struct{})
+	d.activeEngine = target
+	d.modelReady = newReady
+	d.mu.Unlock()
+
 	go func() {
 		defer d.engineSwitching.Store(false)
-
-		d.mu.Lock()
-		if d.recording || d.pending.Load() > 0 {
-			cur := d.activeEngine
-			d.mu.Unlock()
-			if d.tr != nil {
-				d.tr.SetStreaming(cur == "audiocpp")
-			}
-			notify("🎤 vole", "wait for the current dictation to finish before switching")
-			return
-		}
-		if d.activeEngine == target {
-			d.mu.Unlock()
-			return
-		}
-		prev := d.activeEngine
-		newReady := make(chan struct{})
-		d.activeEngine = target
-		d.modelReady = newReady
-		d.mu.Unlock()
 
 		if d.tr != nil {
 			d.tr.SetStreaming(target == "audiocpp")
@@ -385,7 +427,10 @@ func (d *Daemon) requestSwitchEngine(target string) {
 		// Unload previous engine before loading the new one (frees Whisper's VRAM).
 		d.unloadEngines()
 
-		if err := d.loadEngine(target, newReady); err != nil {
+		if err := d.loadEngine(d.runCtx, target, newReady); err != nil {
+			if d.closing.Load() {
+				return
+			}
 			fmt.Fprintf(os.Stderr, "vole daemon: switch to %s failed: %v\n", target, err)
 			notify("🎤 vole", "failed to switch to "+target+" — reverting")
 			rollbackReady := make(chan struct{})
@@ -396,11 +441,12 @@ func (d *Daemon) requestSwitchEngine(target string) {
 			if d.tr != nil {
 				d.tr.SetStreaming(prev == "audiocpp")
 			}
-			if rerr := d.loadEngine(prev, rollbackReady); rerr != nil {
+			if rerr := d.loadEngine(d.runCtx, prev, rollbackReady); rerr != nil {
 				fmt.Fprintf(os.Stderr, "vole daemon: revert to %s failed: %v\n", prev, rerr)
 			}
 		}
 	}()
+	return nil
 }
 
 func (d *Daemon) unloadEngines() {
@@ -425,6 +471,10 @@ func (d *Daemon) unloadEngines() {
 }
 
 func (d *Daemon) closeEngines() {
+	d.closing.Store(true)
+	if d.runCancel != nil {
+		d.runCancel()
+	}
 	d.unloadEngines()
 }
 
@@ -455,8 +505,11 @@ func (d *Daemon) handle(conn net.Conn) {
 			d.mu.Unlock()
 			fmt.Fprint(conn, eng)
 		} else {
-			d.requestSwitchEngine(arg)
-			fmt.Fprint(conn, "OK")
+			if err := d.requestSwitchEngine(arg); err != nil {
+				fmt.Fprintf(conn, "ERR %v", err)
+			} else {
+				fmt.Fprint(conn, "OK")
+			}
 		}
 	default:
 		fmt.Fprint(conn, "ERR")
@@ -491,26 +544,32 @@ func (d *Daemon) toggleRecording() {
 }
 
 func (d *Daemon) start(lang string, byClick bool) {
+	// Snapshot engine choice and open any streaming network connection BEFORE
+	// taking the final recording lock so a slow dial never stalls d.mu.
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if !d.enabled || d.recording {
+		d.mu.Unlock()
 		return // disabled in the tray, or idempotent (key autorepeat)
 	}
+	wantStream := d.activeEngine == "audiocpp"
+	ready := d.modelReady
+	se := d.streamEng
+	d.mu.Unlock()
 
 	var stream asr.StreamSession
 	var onChunk func([]byte)
-	if d.activeEngine == "audiocpp" {
+	if wantStream {
 		select {
-		case <-d.modelReady:
+		case <-ready:
 		default:
 			fmt.Fprintln(os.Stderr, "vole daemon: audiocpp engine is still starting — ignoring press")
 			return
 		}
-		if d.streamEng == nil {
+		if se == nil {
 			fmt.Fprintln(os.Stderr, "vole daemon: audiocpp engine unavailable")
 			return
 		}
-		st, err := d.streamEng.StartStream(context.Background(), asr.StreamOpts{})
+		st, err := se.StartStream(d.runCtx, asr.StreamOpts{})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "vole daemon: start stream:", err)
 			return
@@ -519,6 +578,15 @@ func (d *Daemon) start(lang string, byClick bool) {
 		onChunk = func(pcm16 []byte) {
 			_ = st.WritePCM(pcm16)
 		}
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.enabled || d.recording || (wantStream && (d.activeEngine != "audiocpp" || d.streamEng != se)) {
+		if stream != nil {
+			stream.Cancel()
+		}
+		return
 	}
 
 	if err := d.rec.StartStream(onChunk); err != nil {
@@ -553,12 +621,13 @@ func (d *Daemon) start(lang string, byClick bool) {
 		d.carryMu.Unlock()
 	}
 
+	gen := d.overlayGen.Add(1)
 	d.ind.Show(lang)
 	if mergePrefix != "" {
 		d.ind.SetTranscript(mergePrefix, "")
 	}
 	if stream != nil {
-		go d.pumpStreamOverlay(stream, mergePrefix)
+		go d.pumpStreamOverlay(stream, mergePrefix, gen)
 	}
 	d.levelStop = make(chan struct{})
 	go d.feedLevel(d.levelStop)
@@ -568,11 +637,12 @@ func (d *Daemon) start(lang string, byClick bool) {
 }
 
 // pumpStreamOverlay forwards live transcript deltas from an active stream to
-// the indicator overlay. Stops cleanly when the stream ends or is canceled.
-func (d *Daemon) pumpStreamOverlay(st asr.StreamSession, prefix string) {
+// the indicator overlay. Gated by overlayGen so trailing deltas from a previous
+// or canceled dictation cannot overwrite a newer overlay state.
+func (d *Daemon) pumpStreamOverlay(st asr.StreamSession, prefix string, gen uint64) {
 	for ev := range st.Events() {
-		if ev.Final {
-			continue // transcribe() updates the final (possibly merged) text
+		if ev.Final || d.overlayGen.Load() != gen {
+			continue
 		}
 		confirmed := ev.Confirmed
 		if prefix != "" {
@@ -582,15 +652,17 @@ func (d *Daemon) pumpStreamOverlay(st asr.StreamSession, prefix string) {
 				confirmed = prefix
 			}
 		}
-		d.ind.SetTranscript(confirmed, ev.Pending)
+		if d.overlayGen.Load() == gen {
+			d.ind.SetTranscript(confirmed, ev.Pending)
+		}
 	}
 }
 
 // ensureModels downloads missing whisper/VAD model files, showing progress in
 // the tray tooltip and the overlay popup. No-op if both files already exist.
-func (d *Daemon) ensureModels() error {
+func (d *Daemon) ensureModels(ctx context.Context) error {
 	for _, p := range []string{d.cfg.VAD, d.cfg.Model} {
-		if err := d.ensureModelFile(p); err != nil {
+		if err := d.ensureModelFile(ctx, p); err != nil {
 			return err
 		}
 	}
@@ -599,14 +671,14 @@ func (d *Daemon) ensureModels() error {
 
 // ensureModelFile downloads a single model file when missing, updating the tray
 // tooltip and overlay progress bar.
-func (d *Daemon) ensureModelFile(path string) error {
+func (d *Daemon) ensureModelFile(ctx context.Context, path string) error {
 	if path == "" || models.Exists(path) {
 		return nil
 	}
 	label := modelLabel(path)
 	notify("🎤 vole", "downloading "+label+"…")
 	d.ind.ShowDownload(label)
-	err := models.Ensure(path, func(done, total int64) {
+	err := models.EnsureContext(ctx, path, func(done, total int64) {
 		frac := 0.0
 		if total > 0 {
 			frac = float64(done) / float64(total)
@@ -745,6 +817,10 @@ func (d *Daemon) stop(lang string) {
 	peak := d.rec.Peak()
 	stream := d.activeStream
 	d.activeStream = nil
+	// Increment pending BEFORE clearing recording and releasing d.mu so
+	// requestSwitchEngine cannot slip through the window and unload the active
+	// engine while this dictation is transitioning to the worker queue.
+	d.pending.Add(1)
 	d.recording = false
 	j := job{samples: samples, peak: peak, byClick: d.byClick, merge: d.mergeNext, stream: stream}
 	if lang != "" {
@@ -771,6 +847,7 @@ func (d *Daemon) stop(lang string) {
 		if j.merge {
 			d.withdrawMerge() // nothing to merge after all — let the pending text land
 		}
+		d.pending.Add(-1)
 		d.setIdleIfDrained() // silence / empty press — don't inject hallucinations
 		return
 	}
@@ -780,7 +857,6 @@ func (d *Daemon) stop(lang string) {
 		_ = j.stream.CloseAudio()
 	}
 
-	d.pending.Add(1)
 	d.ind.SetMode(platform.ModeProcessing) // indicator: transcribing
 	if d.tr != nil {
 		d.tr.SetState(tray.StateProcessing)
@@ -870,6 +946,7 @@ func (d *Daemon) setIdleIfDrained() {
 	if recording {
 		return // a new dictation owns the overlay now
 	}
+	d.overlayGen.Add(1)
 	d.ind.Hide()
 	if d.tr != nil && enabled {
 		d.tr.SetState(tray.StateIdle)
@@ -887,6 +964,21 @@ func (d *Daemon) transcribe(j job) (textJob, bool) {
 	ready := d.modelReady
 	d.mu.Unlock()
 	<-ready // wait for the active engine to finish loading
+	d.carryMu.Lock()
+	startCancelGen := d.cancelGen
+	if j.stream != nil {
+		d.transcribeStream = j.stream
+	}
+	d.carryMu.Unlock()
+	defer func() {
+		if j.stream != nil {
+			d.carryMu.Lock()
+			if d.transcribeStream == j.stream {
+				d.transcribeStream = nil
+			}
+			d.carryMu.Unlock()
+		}
+	}()
 	t0 := time.Now()
 	translateMode := d.cfg.Translate && d.cfg.Hotkey.LangShift == "en" && j.lang == "en" && !d.englishInput.Load()
 
@@ -948,6 +1040,15 @@ func (d *Daemon) transcribe(j job) (textJob, bool) {
 		fmt.Fprintf(os.Stderr, "[vole] %s | audio %.1fs | transcribed in %.2fs | peak=%.3f | %q\n",
 			j.lang, audioSec, dur.Seconds(), peak, text)
 	}
+	// If the user canceled while transcribe() was running, drop the result
+	// instead of starting a brand-new epoch and injecting after "Canceled".
+	d.carryMu.Lock()
+	canceled := d.cancelGen != startCancelGen
+	d.carryMu.Unlock()
+	if canceled {
+		fmt.Fprintln(os.Stderr, "[vole] transcription canceled — dropping result")
+		return textJob{}, false
+	}
 	// Merge mode: this dictation continues one whose text has not landed yet —
 	// append to the pending raw transcript so the whole thing is post-processed
 	// again. This happens here, in the transcribe stage, because that is where we
@@ -957,14 +1058,17 @@ func (d *Daemon) transcribe(j job) (textJob, bool) {
 	// cycle: a dictation started after that begins a new text.
 	text, epoch := d.mergeCarry(text, j.lang, j.merge)
 	if text != "" {
+		d.overlayGen.Add(1)
 		d.setTranscriptIfNotRecording(text, "")
 	}
+	_, nopInd := d.ind.(platform.Nop)
+	livePreviewed := j.stream != nil && d.cfg.Overlay.Transcript && !nopInd
 	return textJob{
 		text:          text,
 		lang:          j.lang,
 		byClick:       j.byClick,
 		translateMode: translateMode,
-		streaming:     j.stream != nil,
+		streaming:     livePreviewed,
 		epoch:         epoch,
 	}, true
 }
@@ -1225,14 +1329,20 @@ func (d *Daemon) cancelProcessing() {
 	}
 	d.carryMu.Lock()
 	cancel := d.jobCancel
+	st := d.transcribeStream
 	d.carry = ""
 	d.carryLang = ""
 	d.merging = 0 // the announced merges died with the backlog
 	d.epoch++     // invalidate anything already past its cancellation point
+	d.cancelGen++ // drop any in-flight transcribe() result
 	d.carryMu.Unlock()
+	if st != nil {
+		st.Cancel()
+	}
 	if cancel != nil {
 		cancel()
 	}
+	d.overlayGen.Add(1)
 	fmt.Fprintln(os.Stderr, "[vole] processing canceled by the user")
 	notifyCanceled(d)
 	d.setIdleIfDrained()

@@ -51,10 +51,13 @@ type Daemon struct {
 
 	englishInput atomic.Bool // English-input runtime toggle (tray checkbox); overrides base/shift language and disables translate-mode while on; resets to cfg.EnglishInput on restart
 
-	ctx          *whisper.Context    // batch whisper backend (asr.engine == "whisper")
-	streamEng    asr.StreamingEngine // streaming backend (asr.engine == "audiocpp")
-	activeStream asr.StreamSession   // guarded by mu; active streaming session while recording
-	modelReady   chan struct{}       // closed once the configured ASR engine is ready
+	engineMu        sync.Mutex          // serializes engine load/unload/switch and whisper Transcribe
+	activeEngine    string              // "whisper" or "audiocpp"; guarded by mu
+	engineSwitching atomic.Bool         // true while a runtime engine switch is in progress
+	ctx             *whisper.Context    // batch whisper backend; guarded by engineMu
+	streamEng       asr.StreamingEngine // streaming backend; guarded by mu & engineMu
+	activeStream    asr.StreamSession   // guarded by mu; active streaming session while recording
+	modelReady      chan struct{}       // guarded by mu; closed once the active engine is ready
 
 	ind       platform.Indicator // overlay (X11) or Nop (Wayland tray-only); never nil
 	inj       platform.Injector  // text injection backend; never nil
@@ -134,7 +137,8 @@ func Run(version string) error {
 	}
 	defer func() { ln.Close(); os.Remove(sock) }()
 
-	d := &Daemon{cfg: cfg, rec: &audio.Recorder{}, enabled: true, modelReady: make(chan struct{}), version: version}
+	initialEngine := normalizeEngine(cfg.ASR.Engine)
+	d := &Daemon{cfg: cfg, rec: &audio.Recorder{}, enabled: true, activeEngine: initialEngine, modelReady: make(chan struct{}), version: version}
 	d.postScript = cfg.PostProcess
 	if cfg.PostProcess != "" {
 		d.postOn.Store(cfg.PostProcessOn)
@@ -180,10 +184,14 @@ func Run(version string) error {
 	if cfg.PostProcess != "" {
 		onMerge = d.toggleMerge
 	}
+	var onStreaming func()
+	if d.canStream() {
+		onStreaming = d.toggleStreamingEngine
+	}
 	d.tr = tray.Run(d.toggleEnabled, func() {
 		d.closeEngines()
 		os.Exit(0)
-	}, d.toggleRecording, d.pasteHistory, cfg.HistorySize, onAutoPaste, cfg.AutoPaste, onPostProcess, d.postOn.Load(), onEnglishInput, d.englishInput.Load(), onMerge, d.merge.Load(), d.version)
+	}, d.toggleRecording, d.pasteHistory, cfg.HistorySize, onAutoPaste, cfg.AutoPaste, onPostProcess, d.postOn.Load(), onEnglishInput, d.englishInput.Load(), onMerge, d.merge.Load(), onStreaming, initialEngine == "audiocpp", d.version)
 	d.hist.OnChange(func(entries []history.Entry) {
 		texts := make([]string, len(entries))
 		for i, e := range entries {
@@ -229,23 +237,54 @@ func Run(version string) error {
 	}
 }
 
-func (d *Daemon) initEngine() {
-	switch strings.ToLower(strings.TrimSpace(d.cfg.ASR.Engine)) {
+func normalizeEngine(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "whisper":
+		return "whisper"
+	case "audiocpp", "gigaam", "gigaam-v4":
+		return "audiocpp"
+	default:
+		return strings.ToLower(strings.TrimSpace(name))
+	}
+}
+
+func (d *Daemon) canStream() bool {
+	ac := d.cfg.ASR.AudioCPP
+	return strings.TrimSpace(ac.URL) != "" || strings.TrimSpace(ac.ServerBin) != ""
+}
+
+func (d *Daemon) initEngine() {
+	d.mu.Lock()
+	eng := d.activeEngine
+	ready := d.modelReady
+	d.mu.Unlock()
+	if err := d.loadEngine(eng, ready); err != nil {
+		fmt.Fprintln(os.Stderr, "vole daemon:", err)
+		notify("🎤 vole", "engine startup failed: "+eng)
+		os.Exit(1)
+	}
+}
+
+// loadEngine initializes the requested ASR backend ("whisper" or "audiocpp")
+// and closes ready once it can accept audio. Serialized by engineMu.
+func (d *Daemon) loadEngine(target string, ready chan struct{}) error {
+	d.engineMu.Lock()
+	defer d.engineMu.Unlock()
+
+	switch target {
+	case "whisper":
 		if err := d.ensureModels(); err != nil {
-			fmt.Fprintln(os.Stderr, "vole daemon:", err)
-			notify("🎤 vole", "model download failed")
-			os.Exit(1)
+			return err
 		}
 		ctx, err := whisper.New(d.cfg.Model, true, d.cfg.VAD, d.cfg.VADThreshold)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "vole daemon:", err)
-			notify("🎤 vole", "model loading failed")
-			os.Exit(1)
+			return err
 		}
 		d.ctx = ctx
-		close(d.modelReady)
-		notify("🎤 vole", "large-v3 model loaded (GPU) — ready")
+		close(ready)
+		fmt.Fprintln(os.Stderr, "[vole] batch ASR ready: whisper (GPU)")
+		notify("🎤 vole", "Whisper (GPU) — ready")
+		return nil
 	case "audiocpp":
 		ac := d.cfg.ASR.AudioCPP
 		eng, err := audiocpp.New(audiocpp.Config{
@@ -259,25 +298,104 @@ func (d *Daemon) initEngine() {
 			Threads:         ac.Threads,
 		})
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "vole daemon:", err)
-			notify("🎤 vole", "audiocpp startup failed")
-			os.Exit(1)
+			return err
 		}
 		d.mu.Lock()
 		d.streamEng = eng
 		d.mu.Unlock()
 		<-eng.Ready()
-		close(d.modelReady)
+		close(ready)
 		fmt.Fprintf(os.Stderr, "[vole] streaming ASR ready: %s\n", eng.Name())
-		notify("🎤 vole", eng.Name()+" streaming — ready")
+		notify("🎤 vole", "GigaAM-v4 streaming — ready")
+		return nil
 	default:
-		fmt.Fprintf(os.Stderr, "vole daemon: unknown asr.engine %q\n", d.cfg.ASR.Engine)
-		notify("🎤 vole", "unknown asr.engine: "+d.cfg.ASR.Engine)
-		os.Exit(1)
+		return fmt.Errorf("unknown asr.engine %q", target)
 	}
 }
 
-func (d *Daemon) closeEngines() {
+// toggleStreamingEngine switches between GigaAM-v4 streaming and Whisper
+// offline at runtime from the tray menu. Unloads the previous engine so GPU
+// VRAM (3.5 GB for Whisper) is freed immediately when switching to GigaAM.
+func (d *Daemon) toggleStreamingEngine() {
+	d.mu.Lock()
+	cur := d.activeEngine
+	d.mu.Unlock()
+	if cur == "audiocpp" {
+		d.requestSwitchEngine("whisper")
+	} else {
+		d.requestSwitchEngine("audiocpp")
+	}
+}
+
+func (d *Daemon) requestSwitchEngine(target string) {
+	target = normalizeEngine(target)
+	if target == "audiocpp" && !d.canStream() {
+		notify("🎤 vole", "GigaAM is not configured in config.yaml")
+		return
+	}
+	if target != "whisper" && target != "audiocpp" {
+		return
+	}
+	if !d.engineSwitching.CompareAndSwap(false, true) {
+		notify("🎤 vole", "engine switch already in progress")
+		return
+	}
+	go func() {
+		defer d.engineSwitching.Store(false)
+
+		d.mu.Lock()
+		if d.recording || d.pending.Load() > 0 {
+			cur := d.activeEngine
+			d.mu.Unlock()
+			if d.tr != nil {
+				d.tr.SetStreaming(cur == "audiocpp")
+			}
+			notify("🎤 vole", "wait for the current dictation to finish before switching")
+			return
+		}
+		if d.activeEngine == target {
+			d.mu.Unlock()
+			return
+		}
+		prev := d.activeEngine
+		newReady := make(chan struct{})
+		d.activeEngine = target
+		d.modelReady = newReady
+		d.mu.Unlock()
+
+		if d.tr != nil {
+			d.tr.SetStreaming(target == "audiocpp")
+		}
+		if target == "audiocpp" {
+			notify("🎤 vole", "switching to GigaAM-v4 streaming…")
+		} else {
+			notify("🎤 vole", "switching to Whisper (GPU)…")
+		}
+
+		// Unload previous engine before loading the new one (frees Whisper's VRAM).
+		d.unloadEngines()
+
+		if err := d.loadEngine(target, newReady); err != nil {
+			fmt.Fprintf(os.Stderr, "vole daemon: switch to %s failed: %v\n", target, err)
+			notify("🎤 vole", "failed to switch to "+target+" — reverting")
+			rollbackReady := make(chan struct{})
+			d.mu.Lock()
+			d.activeEngine = prev
+			d.modelReady = rollbackReady
+			d.mu.Unlock()
+			if d.tr != nil {
+				d.tr.SetStreaming(prev == "audiocpp")
+			}
+			if rerr := d.loadEngine(prev, rollbackReady); rerr != nil {
+				fmt.Fprintf(os.Stderr, "vole daemon: revert to %s failed: %v\n", prev, rerr)
+			}
+		}
+	}()
+}
+
+func (d *Daemon) unloadEngines() {
+	d.engineMu.Lock()
+	defer d.engineMu.Unlock()
 	d.mu.Lock()
 	se := d.streamEng
 	d.streamEng = nil
@@ -294,6 +412,10 @@ func (d *Daemon) closeEngines() {
 		d.ctx.Close()
 		d.ctx = nil
 	}
+}
+
+func (d *Daemon) closeEngines() {
+	d.unloadEngines()
 }
 
 func (d *Daemon) handle(conn net.Conn) {
@@ -316,6 +438,16 @@ func (d *Daemon) handle(conn net.Conn) {
 		fmt.Fprint(conn, "OK")
 	case "PING":
 		fmt.Fprint(conn, "OK")
+	case "ENGINE":
+		if arg == "" {
+			d.mu.Lock()
+			eng := d.activeEngine
+			d.mu.Unlock()
+			fmt.Fprint(conn, eng)
+		} else {
+			d.requestSwitchEngine(arg)
+			fmt.Fprint(conn, "OK")
+		}
 	default:
 		fmt.Fprint(conn, "ERR")
 	}
@@ -357,7 +489,7 @@ func (d *Daemon) start(lang string, byClick bool) {
 
 	var stream asr.StreamSession
 	var onChunk func([]byte)
-	if strings.EqualFold(strings.TrimSpace(d.cfg.ASR.Engine), "audiocpp") {
+	if d.activeEngine == "audiocpp" {
 		select {
 		case <-d.modelReady:
 		default:
@@ -736,7 +868,10 @@ func (d *Daemon) transcribe(j job) (textJob, bool) {
 	samples, peak := j.samples, j.peak
 	audioSec := float64(len(samples)) / float64(audio.SampleRate)
 
-	<-d.modelReady // wait for the model to load if it is still loading
+	d.mu.Lock()
+	ready := d.modelReady
+	d.mu.Unlock()
+	<-ready // wait for the active engine to finish loading
 	t0 := time.Now()
 	translateMode := d.cfg.Translate && d.cfg.Hotkey.LangShift == "en" && j.lang == "en" && !d.englishInput.Load()
 
@@ -757,7 +892,10 @@ func (d *Daemon) transcribe(j job) (textJob, bool) {
 		fmt.Fprintf(os.Stderr, "[vole] %s | audio %.1fs | stream flush in %.3fs | peak=%.3f | %q\n",
 			j.lang, audioSec, dur.Seconds(), peak, text)
 	} else {
-		if d.ctx == nil {
+		d.engineMu.Lock()
+		ctx := d.ctx
+		if ctx == nil {
+			d.engineMu.Unlock()
 			fmt.Fprintln(os.Stderr, "vole daemon: whisper context unavailable")
 			if j.merge {
 				d.withdrawMerge()
@@ -782,7 +920,8 @@ func (d *Daemon) transcribe(j job) (textJob, bool) {
 		} else {
 			prompt = d.whisperPrompt(j.lang)
 		}
-		text, err = d.ctx.Transcribe(samples, transcribeLang, threads, prompt)
+		text, err = ctx.Transcribe(samples, transcribeLang, threads, prompt)
+		d.engineMu.Unlock()
 		dur := time.Since(t0)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "vole daemon: transcribe:", err)

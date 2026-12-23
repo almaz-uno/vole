@@ -9,10 +9,14 @@ import (
 	"image/color"
 	"image/png"
 	"math"
+	"os"
 	"strings"
 	"sync"
 
 	"fyne.io/systray"
+	"golang.org/x/image/font"
+	"golang.org/x/image/font/opentype"
+	"golang.org/x/image/math/fixed"
 )
 
 // State is the visual state shown by the icon.
@@ -32,21 +36,50 @@ var (
 	colRec      = color.NRGBA{229, 57, 53, 255}  // red — recording
 	colProc     = color.NRGBA{255, 179, 0, 255}  // amber — transcribing
 	colPost     = color.NRGBA{33, 150, 243, 255} // blue — post-processing hook running
+
+	badgeFontPaths = []string{
+		"/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+		"/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+		"/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+		"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+	}
 )
+
+type iconSet struct {
+	disabled, idle, rec, proc, post []byte
+}
+
+func (is iconSet) forState(s State) []byte {
+	switch s {
+	case StateDisabled:
+		return is.disabled
+	case StateRecording:
+		return is.rec
+	case StateProcessing:
+		return is.proc
+	case StatePostProcessing:
+		return is.post
+	default:
+		return is.idle
+	}
+}
 
 // Tray manages the tray icon and its menu.
 type Tray struct {
-	disabled, idle, rec, proc, post []byte
-	tooltip                         string // base tooltip, restored after transient messages
-	mToggle                         *systray.MenuItem
-	mAutoPaste                      *systray.MenuItem // "Auto-paste" checkbox; nil if not applicable
-	mPostProcess                    *systray.MenuItem // "Post-process" checkbox; nil if not applicable
-	mEnglishInput                   *systray.MenuItem // "English input" checkbox; always shown
-	mMerge                          *systray.MenuItem // "Merge dictations" checkbox; nil if not applicable
+	iconsW, iconsG iconSet // pre-rendered circles with lowercase 'w' (Whisper) and 'g' (GigaAM)
+	tooltip        string  // base tooltip, restored after transient messages
+	mToggle        *systray.MenuItem
+	mAutoPaste     *systray.MenuItem // "Auto-paste" checkbox; nil if not applicable
+	mPostProcess   *systray.MenuItem // "Post-process" checkbox; nil if not applicable
+	mEnglishInput  *systray.MenuItem // "English input" checkbox; always shown
+	mMerge         *systray.MenuItem // "Merge dictations" checkbox; nil if not applicable
+	mStreaming     *systray.MenuItem // "Streaming (GigaAM)" checkbox; nil if audiocpp is not configured
 
 	onHistory func(idx int) // invoked with the index of a clicked history entry
 
 	mu          sync.Mutex
+	curState    State
+	streaming   bool                // true = GigaAM ('g'), false = Whisper ('w')
 	hist        []*systray.MenuItem // history pool (newest first); nil until ready
 	pendingHist []string            // history set before the menu was built
 }
@@ -61,16 +94,19 @@ type Tray struct {
 // it on each click; pass nil to omit the item (e.g. no post-process script
 // configured). onEnglishInput adds an "English input" checkbox (initial state
 // englishInputOn) that runs it on each click; pass nil to omit. onMerge adds a
-// "Merge dictations" checkbox (initial state mergeOn) the same way. version is
-// the build version, shown as a disabled menu title and in the tooltip. The
-// returned Tray can be updated immediately, before the tray host is ready.
-func Run(onToggle, onQuit, onTap func(), onHistory func(idx int), historySize int, onAutoPaste func(), autoPasteOn bool, onPostProcess func(), postProcessOn bool, onEnglishInput func(), englishInputOn bool, onMerge func(), mergeOn bool, version string) *Tray {
+// "Merge dictations" checkbox (initial state mergeOn) the same way. onStreaming,
+// if non-nil, adds a "Streaming (GigaAM)" checkbox (initial state streamingOn)
+// that switches between GigaAM streaming ('g' badge) and Whisper offline ('w'
+// badge). version is the build version, shown as a disabled menu title and in
+// the tooltip. The returned Tray can be updated immediately, before the tray
+// host is ready.
+func Run(onToggle, onQuit, onTap func(), onHistory func(idx int), historySize int, onAutoPaste func(), autoPasteOn bool, onPostProcess func(), postProcessOn bool, onEnglishInput func(), englishInputOn bool, onMerge func(), mergeOn bool, onStreaming func(), streamingOn bool, version string) *Tray {
+	face := loadBadgeFont()
 	t := &Tray{
-		disabled:  pngCircle(colDisabled),
-		idle:      pngCircle(colIdle),
-		rec:       pngCircle(colRec),
-		proc:      pngCircle(colProc),
-		post:      pngCircle(colPost),
+		iconsW:    buildIconSet(face, 'w'),
+		iconsG:    buildIconSet(face, 'g'),
+		curState:  StateIdle,
+		streaming: streamingOn,
 		tooltip:   "vole " + version + " — voice dictation",
 		onHistory: onHistory,
 	}
@@ -85,7 +121,7 @@ func Run(onToggle, onQuit, onTap func(), onHistory func(idx int), historySize in
 	ready := func() {
 		systray.SetTitle("vole")
 		systray.SetTooltip(t.tooltip)
-		systray.SetIcon(t.idle)
+		t.applyIcon()
 
 		// version title, greyed (like the recent-dictations header below)
 		mVersion := systray.AddMenuItem("vole "+version, "")
@@ -119,6 +155,12 @@ func Run(onToggle, onQuit, onTap func(), onHistory func(idx int), historySize in
 				"Dictating again before the text lands continues it instead of starting a new one", mergeOn)
 			mergeCh = t.mMerge.ClickedCh
 		}
+		var streamingCh <-chan struct{}
+		if onStreaming != nil {
+			t.mStreaming = systray.AddMenuItemCheckbox("Streaming (GigaAM)",
+				"On: streaming GigaAM-v4 (CPU, live overlay). Off: offline Whisper (GPU)", streamingOn)
+			streamingCh = t.mStreaming.ClickedCh
+		}
 		mQuit := systray.AddMenuItem("Quit", "Stop vole")
 		go func() {
 			for {
@@ -140,6 +182,10 @@ func Run(onToggle, onQuit, onTap func(), onHistory func(idx int), historySize in
 				case <-mergeCh: // nil when omitted: this case never fires
 					if onMerge != nil {
 						onMerge()
+					}
+				case <-streamingCh: // nil when omitted: this case never fires
+					if onStreaming != nil {
+						onStreaming()
 					}
 				case <-mQuit.ClickedCh:
 					systray.Quit()
@@ -220,9 +266,9 @@ func (t *Tray) SetEnabled(enabled bool) {
 		}
 	}
 	if enabled {
-		systray.SetIcon(t.idle)
+		t.SetState(StateIdle)
 	} else {
-		systray.SetIcon(t.disabled)
+		t.SetState(StateDisabled)
 	}
 }
 
@@ -274,6 +320,22 @@ func (t *Tray) SetMerge(on bool) {
 	}
 }
 
+// SetStreaming reflects the active ASR engine in both the menu checkbox and
+// the tray icon badge ('g' for GigaAM streaming, 'w' for Whisper offline).
+func (t *Tray) SetStreaming(on bool) {
+	t.mu.Lock()
+	t.streaming = on
+	t.mu.Unlock()
+	if t.mStreaming != nil {
+		if on {
+			t.mStreaming.Check()
+		} else {
+			t.mStreaming.Uncheck()
+		}
+	}
+	t.applyIcon()
+}
+
 // SetTooltip updates the tray tooltip (e.g. download progress).
 func (t *Tray) SetTooltip(s string) {
 	systray.SetTooltip(s)
@@ -284,27 +346,62 @@ func (t *Tray) ResetTooltip() {
 	systray.SetTooltip(t.tooltip)
 }
 
-// SetState updates the icon for the current dictation phase.
+// SetState updates the icon for the current dictation phase, preserving the
+// active engine badge ('w' / 'g').
 func (t *Tray) SetState(s State) {
-	switch s {
-	case StateDisabled:
-		systray.SetIcon(t.disabled)
-	case StateRecording:
-		systray.SetIcon(t.rec)
-	case StateProcessing:
-		systray.SetIcon(t.proc)
-	case StatePostProcessing:
-		systray.SetIcon(t.post)
-	default:
-		systray.SetIcon(t.idle)
+	t.mu.Lock()
+	t.curState = s
+	t.mu.Unlock()
+	t.applyIcon()
+}
+
+func (t *Tray) applyIcon() {
+	t.mu.Lock()
+	s, streaming := t.curState, t.streaming
+	t.mu.Unlock()
+	if streaming {
+		systray.SetIcon(t.iconsG.forState(s))
+	} else {
+		systray.SetIcon(t.iconsW.forState(s))
 	}
 }
 
-// pngCircle draws a filled antialiased circle of the given color (PNG, alpha).
-func pngCircle(c color.NRGBA) []byte {
+func buildIconSet(face font.Face, badge rune) iconSet {
+	return iconSet{
+		disabled: pngCircle(colDisabled, face, badge),
+		idle:     pngCircle(colIdle, face, badge),
+		rec:      pngCircle(colRec, face, badge),
+		proc:     pngCircle(colProc, face, badge),
+		post:     pngCircle(colPost, face, badge),
+	}
+}
+
+func loadBadgeFont() font.Face {
+	for _, p := range badgeFontPaths {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		ft, err := opentype.Parse(b)
+		if err != nil {
+			continue
+		}
+		face, err := opentype.NewFace(ft, &opentype.FaceOptions{
+			Size: 30, DPI: 96, Hinting: font.HintingFull,
+		})
+		if err == nil {
+			return face
+		}
+	}
+	return nil
+}
+
+// pngCircle draws a filled antialiased circle of the given color (PNG, alpha)
+// with an optional centered lowercase mode badge ('w' / 'g') inside.
+func pngCircle(c color.NRGBA, face font.Face, badge rune) []byte {
 	const s = 64
 	img := image.NewNRGBA(image.Rect(0, 0, s, s))
-	cx, cy, r := float64(s)/2, float64(s)/2, float64(s)*0.40
+	cx, cy, r := float64(s)/2, float64(s)/2, float64(s)*0.44
 	for y := 0; y < s; y++ {
 		for x := 0; x < s; x++ {
 			d := math.Hypot(float64(x)+0.5-cx, float64(y)+0.5-cy)
@@ -317,6 +414,30 @@ func pngCircle(c color.NRGBA) []byte {
 			}
 			img.SetNRGBA(x, y, color.NRGBA{c.R, c.G, c.B, uint8(float64(c.A) * cov)})
 		}
+	}
+	if face != nil && badge != 0 {
+		// Pick a high-contrast glyph color against the circle luminance (dark
+		// on bright amber, crisp white on slate/red/blue).
+		lum := 0.299*float64(c.R) + 0.587*float64(c.G) + 0.114*float64(c.B)
+		fg := color.NRGBA{255, 255, 255, 255}
+		if c.A < 200 {
+			fg = color.NRGBA{235, 235, 240, 215}
+		} else if lum > 155 {
+			fg = color.NRGBA{24, 24, 37, 255}
+		}
+		glyph := string(badge)
+		b, _ := font.BoundString(face, glyph)
+		gw := (b.Max.X - b.Min.X).Round()
+		gh := (b.Max.Y - b.Min.Y).Round()
+		dx := (s-gw)/2 - b.Min.X.Round()
+		dy := (s-gh)/2 - b.Min.Y.Round()
+		d := font.Drawer{
+			Dst:  img,
+			Src:  image.NewUniform(fg),
+			Face: face,
+			Dot:  fixed.P(dx, dy),
+		}
+		d.DrawString(glyph)
 	}
 	var buf bytes.Buffer
 	_ = png.Encode(&buf, img)

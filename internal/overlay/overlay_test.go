@@ -76,3 +76,26 @@ func TestLayoutTranscript_BreaksOversizedWordByRunes(t *testing.T) {
 		t.Fatalf("width %d exceeded maxTextW 50", w)
 	}
 }
+
+func TestPutImageStrips_RespectsX11MaxRequestLength(t *testing.T) {
+	const x11MaxReqBytes = 65535 * 4
+	for _, sz := range [][2]int{{188, 46}, {640, 118}, {640, 220}, {1920, 300}} {
+		w, h := sz[0], sz[1]
+		strips := putImageStrips(w, h, maxPutImageBytes)
+		covered := 0
+		for _, st := range strips {
+			if st.y != covered {
+				t.Fatalf("%dx%d: gap at y=%d (expected %d)", w, h, st.y, covered)
+			}
+			reqBytes := 24 + w*st.h*4
+			if reqBytes > x11MaxReqBytes {
+				t.Fatalf("%dx%d: strip y=%d h=%d produces %d bytes > X11 uint16 limit %d",
+					w, h, st.y, st.h, reqBytes, x11MaxReqBytes)
+			}
+			covered += st.h
+		}
+		if covered != h {
+			t.Fatalf("%dx%d: covered %d rows, want %d", w, h, covered, h)
+		}
+	}
+}

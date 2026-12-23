@@ -55,13 +55,14 @@ const (
 	framePeriod = 33 * time.Millisecond
 
 	// Transcript card shown below the indicator pill when live text is present.
-	cardGap        = 6   // transparent vertical gap between the pill and the card
-	cardPadX       = 14  // horizontal padding inside the transcript card
-	cardPadY       = 9   // vertical padding inside the transcript card
-	cardMinW       = 260 // minimum card width once text appears
-	defaultMaxW    = 640 // default maximum card width (clamped to monitorW - 80)
-	defaultMaxLine = 3   // default maximum visible lines in the transcript card
-	monitorMargin  = 80  // keep at least this much horizontal margin on the monitor
+	cardGap          = 6         // transparent vertical gap between the pill and the card
+	cardPadX         = 14        // horizontal padding inside the transcript card
+	cardPadY         = 9         // vertical padding inside the transcript card
+	cardMinW         = 260       // minimum card width once text appears
+	defaultMaxW      = 640       // default maximum card width (clamped to monitorW - 80)
+	defaultMaxLine   = 3         // default maximum visible lines in the transcript card
+	monitorMargin    = 80        // keep at least this much horizontal margin on the monitor
+	maxPutImageBytes = 128 << 10 // keep each PutImage request well below X11's 256 KiB uint16 length cap
 )
 
 // Options configures optional overlay behavior. Zero values use defaults.
@@ -903,7 +904,10 @@ func (o *Overlay) drawDownload(label string, progress float64) {
 	}
 }
 
-// flush: NRGBA → premultiplied BGRA, then PutImage to the window.
+// flush: NRGBA → premultiplied BGRA, then PutImage to the window in horizontal
+// strips. xgb's xproto.PutImage encodes request length in a uint16 (max 256 KiB
+// without BIG-REQUESTS), so sending a wide transcript overlay (>262,116 bytes)
+// in one PutImage overflows the wire length and desynchronizes the X11 stream.
 func (o *Overlay) flush() {
 	w, h := o.img.Rect.Dx(), o.img.Rect.Dy()
 	src := o.img.Pix
@@ -914,8 +918,38 @@ func (o *Overlay) flush() {
 		o.buf[i+2] = byte(r * a / 255) // R
 		o.buf[i+3] = byte(a)           // A
 	}
-	xproto.PutImage(o.conn, xproto.ImageFormatZPixmap, xproto.Drawable(o.win), o.gc,
-		uint16(w), uint16(h), 0, 0, 0, o.depth, o.buf)
+	stride := w * 4
+	for _, st := range putImageStrips(w, h, maxPutImageBytes) {
+		data := o.buf[st.y*stride : (st.y+st.h)*stride]
+		xproto.PutImage(o.conn, xproto.ImageFormatZPixmap, xproto.Drawable(o.win), o.gc,
+			uint16(w), uint16(st.h), 0, int16(st.y), 0, o.depth, data)
+	}
+}
+
+type imageStrip struct {
+	y, h int
+}
+
+// putImageStrips partitions an h-row image of width w (4 Bpp) into horizontal
+// strips whose payload fits within maxBytes.
+func putImageStrips(w, h, maxBytes int) []imageStrip {
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	stride := w * 4
+	rowsPerStrip := maxBytes / stride
+	if rowsPerStrip < 1 {
+		rowsPerStrip = 1
+	}
+	var out []imageStrip
+	for y := 0; y < h; y += rowsPerStrip {
+		sh := rowsPerStrip
+		if y+sh > h {
+			sh = h - y
+		}
+		out = append(out, imageStrip{y: y, h: sh})
+	}
+	return out
 }
 
 // --- drawing primitives with edge antialiasing ---

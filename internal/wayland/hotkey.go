@@ -18,11 +18,17 @@ import (
 // key — the portal cannot surface a live Shift state mid-press, so onLang is
 // never emitted on Wayland.
 const (
-	portalBus    = "org.freedesktop.portal.Desktop"
-	portalPath   = "/org/freedesktop/portal/desktop"
-	gsIface      = "org.freedesktop.portal.GlobalShortcuts"
-	sessionIface = "org.freedesktop.portal.Session"
-	requestIface = "org.freedesktop.portal.Request"
+	portalBus     = "org.freedesktop.portal.Desktop"
+	portalPath    = "/org/freedesktop/portal/desktop"
+	registryIface = "org.freedesktop.host.portal.Registry"
+	gsIface       = "org.freedesktop.portal.GlobalShortcuts"
+	sessionIface  = "org.freedesktop.portal.Session"
+	requestIface  = "org.freedesktop.portal.Request"
+
+	// portalAppID identifies unsandboxed vole to xdg-desktop-portal (1.20+
+	// rejects GlobalShortcuts.CreateSession without a registered app_id, and
+	// KDE persists shortcut bindings per app_id).
+	portalAppID = "vole"
 
 	idDictate    = "dictate"     // base language
 	idDictateAlt = "dictate-alt" // alternate (Shift) language
@@ -92,6 +98,13 @@ func NewHotkey(cfg HotkeyConfig) (*Hotkey, error) {
 	}
 
 	obj := conn.Object(portalBus, portalPath)
+
+	// 0. Register app_id for unsandboxed processes via the host Registry portal
+	// (required by xdg-desktop-portal >= 1.20 for GlobalShortcuts; best-effort
+	// because older portals or sandboxed launches do not need/expose it).
+	if err := obj.Call(registryIface+".Register", 0, portalAppID, map[string]dbus.Variant{}).Err; err != nil {
+		fmt.Fprintf(os.Stderr, "[vole] wayland hotkey: portal Registry.Register(%q): %v (continuing)\n", portalAppID, err)
+	}
 
 	// 1. CreateSession — the session handle arrives via the request Response.
 	res, err := h.request(obj, gsIface+".CreateSession", createTimeout, func(opts map[string]dbus.Variant) {

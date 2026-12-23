@@ -13,12 +13,17 @@ import (
 const (
 	hfWhisper = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
 	hfVAD     = "https://huggingface.co/ggml-org/whisper-vad/resolve/main/"
+	hfGigaAM  = "https://huggingface.co/amx-community/GigaAM-v4-GGUF/resolve/main/"
 )
 
-// URLFor returns the HuggingFace download URL for a known ggml model filename.
-// Whisper models live in ggerganov/whisper.cpp; VAD models in ggml-org/whisper-vad.
+// URLFor returns the HuggingFace download URL for a known model filename.
+// Whisper models live in ggerganov/whisper.cpp, Silero VAD in ggml-org/whisper-vad,
+// and GigaAM-v4 GGUF checkpoints in amx-community/GigaAM-v4-GGUF.
 func URLFor(path string) (string, bool) {
 	name := filepath.Base(path)
+	if strings.HasPrefix(name, "gigaam-v4-") && strings.HasSuffix(name, ".gguf") {
+		return hfGigaAM + name, true
+	}
 	if !strings.HasPrefix(name, "ggml-") || !strings.HasSuffix(name, ".bin") {
 		return "", false
 	}

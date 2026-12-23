@@ -34,19 +34,27 @@ language server resolves the cgo package.
 ## Architecture (`internal/`)
 
 - `whisper` — thin cgo wrapper over whisper.cpp (model load, transcribe).
-- `audio` — microphone capture via `parec` (streamed PCM + RMS level) and WAV decode.
+- `asr` — ASR engine interfaces (`Engine`, `BatchEngine`, `StreamingEngine`, `StreamSession`).
+- `audiocpp` — streaming ASR client + optional managed `audiocpp_server` subprocess
+  for GigaAM-v4 RNN-T (direct full-duplex HTTP/1.1 chunked PCM + SSE over unix socket
+  or TCP, isolated from whisper.cpp's `libggml`).
+- `audio` — microphone capture via `parec` (streamed PCM + optional live chunk callback
+  + RMS level) and WAV decode.
 - `daemon` — resident server: unix socket, orchestrates capture/transcribe/inject,
-  drives the indicator and tray, owns the global hotkey. Picks an X11 or Wayland
-  backend at startup (`backend.go`); the rest depends only on `platform`.
+  drives the indicator and tray, owns the global hotkey, and supports runtime switching
+  between Whisper and GigaAM. Picks an X11 or Wayland backend at startup (`backend.go`);
+  the rest depends only on `platform`.
 - `platform` — backend-neutral interfaces (`Hotkey`, `Injector`, `Indicator`) +
   `Mode`, and `Detect` (auto-select from `WAYLAND_DISPLAY` / `XDG_SESSION_TYPE`).
 - `inject` — types text via `xdotool` (both backends; on Wayland it reaches
   native windows through Xwayland's XTEST bridge and types Unicode layout-independently).
-- `overlay` (X11) — borderless ARGB window near the cursor (status dot + VU meter).
+- `overlay` (X11) — borderless ARGB window centered near the top of the active monitor
+  (status dot + VU meter + optional live transcript card below, flushed in X11 PutImage
+  strips <=128 KiB).
 - `hotkey` (X11) — global PTT via `XGrabKey` (reliable release, live Shift = language switch).
 - `wayland` — Wayland backend: PTT via the GlobalShortcuts desktop portal (DBus).
   Injection stays on `inject` (xdotool); indicator is tray-only.
-- `tray` — StatusNotifier (DBus/SNI) icon: state color + enable/disable toggle.
+- `tray` — StatusNotifier (DBus/SNI) icon: state color + `w`/`g` engine badge + toggles.
 - `config` — defaults ← `~/.config/vole/config.yaml` ← env overrides.
 
 ## Runtime dependencies

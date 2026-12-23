@@ -251,7 +251,7 @@ func normalizeEngine(name string) string {
 
 func (d *Daemon) canStream() bool {
 	ac := d.cfg.ASR.AudioCPP
-	return strings.TrimSpace(ac.URL) != "" || strings.TrimSpace(ac.ServerBin) != ""
+	return strings.TrimSpace(ac.URL) != "" || audiocpp.FindServerBin(ac.ServerBin) != ""
 }
 
 func (d *Daemon) initEngine() {
@@ -288,12 +288,21 @@ func (d *Daemon) loadEngine(target string, ready chan struct{}) error {
 		return nil
 	case "audiocpp":
 		ac := d.cfg.ASR.AudioCPP
+		serverBin := ac.ServerBin
+		if serverBin == "" && strings.TrimSpace(ac.URL) == "" {
+			serverBin = audiocpp.FindServerBin("")
+		}
+		if serverBin != "" && ac.ModelPath != "" {
+			if err := d.ensureModelFile(ac.ModelPath); err != nil {
+				return err
+			}
+		}
 		eng, err := audiocpp.New(audiocpp.Config{
 			URL:             ac.URL,
 			Model:           ac.Model,
 			FutureContextMs: ac.FutureContextMs,
 			Head:            ac.Head,
-			ServerBin:       ac.ServerBin,
+			ServerBin:       serverBin,
 			ModelPath:       ac.ModelPath,
 			Backend:         ac.Backend,
 			Threads:         ac.Threads,
@@ -577,44 +586,49 @@ func (d *Daemon) pumpStreamOverlay(st asr.StreamSession, prefix string) {
 	}
 }
 
-// ensureModels downloads missing model/VAD files, showing progress in the tray
-// tooltip and the overlay popup. No-op if both files already exist.
+// ensureModels downloads missing whisper/VAD model files, showing progress in
+// the tray tooltip and the overlay popup. No-op if both files already exist.
 func (d *Daemon) ensureModels() error {
-	items := []struct{ path, label string }{
-		{d.cfg.VAD, modelLabel(d.cfg.VAD)},
-		{d.cfg.Model, modelLabel(d.cfg.Model)},
-	}
-	for _, it := range items {
-		if models.Exists(it.path) {
-			continue
-		}
-		notify("🎤 vole", "downloading "+it.label+"…")
-		d.ind.ShowDownload(it.label)
-		err := models.Ensure(it.path, func(done, total int64) {
-			frac := 0.0
-			if total > 0 {
-				frac = float64(done) / float64(total)
-			}
-			if d.tr != nil {
-				d.tr.SetTooltip(fmt.Sprintf("vole: downloading %s %d%%", it.label, int(frac*100)))
-			}
-			d.ind.SetProgress(frac)
-		})
-		d.ind.Hide()
-		if d.tr != nil {
-			d.tr.ResetTooltip()
-		}
-		if err != nil {
+	for _, p := range []string{d.cfg.VAD, d.cfg.Model} {
+		if err := d.ensureModelFile(p); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// modelLabel turns ".../ggml-large-v3.bin" into "large-v3" for display.
+// ensureModelFile downloads a single model file when missing, updating the tray
+// tooltip and overlay progress bar.
+func (d *Daemon) ensureModelFile(path string) error {
+	if path == "" || models.Exists(path) {
+		return nil
+	}
+	label := modelLabel(path)
+	notify("🎤 vole", "downloading "+label+"…")
+	d.ind.ShowDownload(label)
+	err := models.Ensure(path, func(done, total int64) {
+		frac := 0.0
+		if total > 0 {
+			frac = float64(done) / float64(total)
+		}
+		if d.tr != nil {
+			d.tr.SetTooltip(fmt.Sprintf("vole: downloading %s %d%%", label, int(frac*100)))
+		}
+		d.ind.SetProgress(frac)
+	})
+	d.ind.Hide()
+	if d.tr != nil {
+		d.tr.ResetTooltip()
+	}
+	return err
+}
+
+// modelLabel turns ".../ggml-large-v3.bin" or ".../gigaam-v4-rnnt-q8_0.gguf"
+// into a compact label for display.
 func modelLabel(path string) string {
 	name := strings.TrimPrefix(filepath.Base(path), "ggml-")
-	return strings.TrimSuffix(name, ".bin")
+	name = strings.TrimSuffix(name, ".bin")
+	return strings.TrimSuffix(name, ".gguf")
 }
 
 // toggleEnabled enables/disables dictation (via the tray click). While disabled,

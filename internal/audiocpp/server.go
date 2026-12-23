@@ -18,6 +18,43 @@ type managedServer struct {
 	done     chan struct{}
 }
 
+// FindServerBin locates the audiocpp_server executable. When configured is
+// non-empty it is returned as-is; otherwise vole checks:
+//  1. next to the running vole binary (release tarball layout),
+//  2. ~/.local/bin/audiocpp_server,
+//  3. PATH (exec.LookPath).
+//
+// Returns "" if no binary is found.
+func FindServerBin(configured string) string {
+	if configured != "" {
+		return configured
+	}
+	if exe, err := os.Executable(); err == nil {
+		if real, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = real
+		}
+		cand := filepath.Join(filepath.Dir(exe), "audiocpp_server")
+		if isExecutableFile(cand) {
+			return cand
+		}
+	}
+	if home := os.Getenv("HOME"); home != "" {
+		cand := filepath.Join(home, ".local", "bin", "audiocpp_server")
+		if isExecutableFile(cand) {
+			return cand
+		}
+	}
+	if p, err := exec.LookPath("audiocpp_server"); err == nil {
+		return p
+	}
+	return ""
+}
+
+func isExecutableFile(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0
+}
+
 func defaultManagedSocket() string {
 	if rt := os.Getenv("XDG_RUNTIME_DIR"); rt != "" {
 		return filepath.Join(rt, "vole-audiocpp.sock")

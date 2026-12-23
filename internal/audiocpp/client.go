@@ -78,6 +78,9 @@ func New(cfg Config) (*Engine, error) {
 	if cfg.Threads <= 0 {
 		cfg.Threads = 6
 	}
+	if cfg.URL == "" && cfg.ServerBin == "" {
+		cfg.ServerBin = FindServerBin("")
+	}
 	if cfg.URL == "" {
 		if cfg.ServerBin != "" {
 			cfg.URL = "unix:" + defaultManagedSocket()

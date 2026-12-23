@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/almaz-uno/vole/internal/audio"
+	"github.com/almaz-uno/vole/internal/audiocpp"
 	"github.com/almaz-uno/vole/internal/config"
 	"github.com/almaz-uno/vole/internal/daemon"
 	"github.com/almaz-uno/vole/internal/inject"
@@ -123,7 +124,13 @@ func ensureDaemon(sock string) {
 // cmdDownload fetches missing model/VAD files from HuggingFace with progress.
 func cmdDownload() {
 	cfg := config.Load()
-	for _, path := range []string{cfg.VAD, cfg.Model} {
+	paths := []string{cfg.VAD, cfg.Model}
+	if strings.EqualFold(cfg.ASR.Engine, "audiocpp") || audiocpp.FindServerBin(cfg.ASR.AudioCPP.ServerBin) != "" {
+		if cfg.ASR.AudioCPP.ModelPath != "" {
+			paths = append(paths, cfg.ASR.AudioCPP.ModelPath)
+		}
+	}
+	for _, path := range paths {
 		name := filepath.Base(path)
 		if models.Exists(path) {
 			fmt.Printf("%s: already present\n", name)

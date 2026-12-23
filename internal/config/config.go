@@ -79,6 +79,7 @@ func Defaults() Config {
 			Engine: "whisper",
 			AudioCPP: AudioCPPConfig{
 				Model:           "gigaam-v4",
+				ModelPath:       filepath.Join(home, ".local/share/dictation/gigaam/gigaam-v4-rnnt-q8_0.gguf"),
 				FutureContextMs: 320,
 				Head:            "e2e",
 				Backend:         "cpu",

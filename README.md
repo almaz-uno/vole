@@ -19,11 +19,18 @@ be inconvenient).
   Wayland the two languages are separate, individually-bound shortcuts.
 - **Pluggable backend**: X11 and Wayland implementations behind one interface,
   selected automatically from the session (override with `backend:` / `VOLE_BACKEND`).
-- **Floating indicator** at the cursor (X11): status dot + live VU meter +
-  language label. On Wayland the tray reflects state (a layer-shell overlay may
-  come later).
-- **Tray icon** (StatusNotifier/DBus): shows state by color and toggles
-  dictation on/off; the model stays resident for instant resume.
+- **Dual ASR engines**: offline [whisper.cpp](https://github.com/ggerganov/whisper.cpp)
+  (Vulkan GPU) and optional live streaming **GigaAM-v4 RNN-T** via
+  [audio.cpp](https://github.com/0xShug0/audio.cpp) (`audiocpp_server`, CPU, 0 VRAM,
+  ~20–40 ms tail flush). Switch between Whisper and GigaAM at runtime from the
+  tray menu (`w` / `g` badge inside the tray circle).
+- **Floating indicator** at the cursor/top-center (X11): status dot + live VU
+  meter + language label, plus a live transcript card below the indicator while
+  streaming (or during post-processing / merge mode). On Wayland the tray
+  reflects state (a layer-shell overlay may come later).
+- **Tray icon** (StatusNotifier/DBus): shows state by color and active engine
+  (`w` / `g`), toggles dictation on/off, auto-paste, post-processing, English
+  input, merge mode, and Whisper/GigaAM streaming.
 - **VAD** (Silero) + a silence threshold to drop empty/clipped recordings.
 - Fast: warm transcription is sub-second per phrase on a mid-range GPU.
 
@@ -68,7 +75,8 @@ Normally you just run the daemon and use the hotkey. Default binding:
 
 Optional `~/.config/vole/config.yaml` (see [`config.yaml.example`](config.yaml.example)).
 Any field may be omitted; missing fields fall back to defaults. Environment
-variables `VOLE_MODEL` / `VOLE_VAD` / `VOLE_SOCK` / `VOLE_BACKEND` override the file.
+variables `VOLE_MODEL` / `VOLE_VAD` / `VOLE_SOCK` / `VOLE_BACKEND` /
+`VOLE_ASR_ENGINE` / `VOLE_AUDIOCPP_URL` override the file.
 
 ```yaml
 backend: auto         # auto | x11 | wayland
@@ -80,7 +88,16 @@ hotkey:
 silence_threshold: 0.005
 model: ~/.local/share/dictation/whisper.cpp/models/ggml-large-v3.bin
 vad: ~/.local/share/dictation/whisper.cpp/models/ggml-silero-v5.1.2.bin
+asr:
+  engine: whisper     # whisper (default) | audiocpp (streaming GigaAM-v4)
 ```
+
+When `audiocpp_server` is installed next to the `vole` binary (included in
+release tarballs), in `~/.local/bin/audiocpp_server`, or on `PATH`, vole enables
+the **Streaming (GigaAM)** tray toggle automatically and downloads
+`gigaam-v4-rnnt-q8_0.gguf` (~259 MB) on demand to
+`~/.local/share/dictation/gigaam/` on first use. Switching to GigaAM unloads
+Whisper and frees its GPU VRAM.
 
 ## Wayland
 

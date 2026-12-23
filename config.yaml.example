@@ -96,23 +96,28 @@ vad: ~/.local/share/dictation/whisper.cpp/models/ggml-silero-v5.1.2.bin
 
 # Speech-recognition engine:
 #   whisper   (default) offline whisper.cpp over Vulkan GPU
-#   audiocpp  streaming ASR (e.g. GigaAM-v4 RNN-T) via audiocpp_server HTTP/SSE.
+#   audiocpp  streaming ASR (GigaAM-v4 RNN-T) via audiocpp_server HTTP/SSE.
 #             Live text streams into the overlay while recording; on release the
 #             final transcript flows through the normal post-process/inject path.
+#             When audiocpp_server is present next to the vole binary, in
+#             ~/.local/bin/audiocpp_server, or on PATH, vole discovers it
+#             automatically, enables the "Streaming (GigaAM)" tray switcher, and
+#             downloads gigaam-v4-rnnt-q8_0.gguf on demand if missing.
 # Override with VOLE_ASR_ENGINE / VOLE_AUDIOCPP_URL.
 # asr:
 #   engine: whisper
 #   audiocpp:
-#     url: http://127.0.0.1:8080   # or unix:/run/user/1000/vole-audiocpp.sock
+#     # Set url only to connect to an externally managed audiocpp_server
+#     # (e.g. http://127.0.0.1:8080 or unix:/run/user/1000/vole-audiocpp.sock).
+#     # Leave url empty to let vole spawn and manage audiocpp_server automatically.
+#     # url: http://127.0.0.1:8080
 #     model: gigaam-v4
+#     model_path: ~/.local/share/dictation/gigaam/gigaam-v4-rnnt-q8_0.gguf
 #     future_context_ms: 320       # 160 | 320 | 640
 #     head: e2e                    # e2e (punctuation/case) | raw
-#     # Optional managed subprocess (leave server_bin empty to connect to an
-#     # externally managed audiocpp_server, e.g. a systemd --user service):
-#     # server_bin: ~/.local/bin/audiocpp_server
-#     # model_path: ~/.local/share/dictation/gigaam/gigaam-v4-rnnt-q8_0.gguf
-#     # backend: cpu               # cpu (default, 0 VRAM) | vulkan
-#     # threads: 6
+#     # server_bin: ~/.local/bin/audiocpp_server  # optional explicit override
+#     backend: cpu                 # cpu (default, 0 VRAM) | vulkan
+#     threads: 6
 
 # X11 floating overlay: live transcript card rendered below the indicator pill.
 # overlay:

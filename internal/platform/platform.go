@@ -77,6 +77,11 @@ type Indicator interface {
 	SetLevel(float64)
 	SetLang(string)
 	SetMode(Mode)
+	// SetTranscript updates the live transcript displayed below the indicator
+	// during recording/processing/post-processing. confirmed is the stable
+	// prefix; pending is an optional mutable tail rendered dimmer. Passing two
+	// empty strings clears the transcript card.
+	SetTranscript(confirmed, pending string)
 	ShowDownload(label string)
 	SetProgress(frac float64)
 	// Toast shows a brief, self-dismissing confirmation (e.g. "copied to
@@ -116,14 +121,15 @@ func Detect(b Backend) Backend {
 // is available.
 type Nop struct{}
 
-func (Nop) Show(string)         {}
-func (Nop) SetLevel(float64)    {}
-func (Nop) SetLang(string)      {}
-func (Nop) SetMode(Mode)        {}
-func (Nop) ShowDownload(string) {}
-func (Nop) SetProgress(float64) {}
-func (Nop) Toast(string)        {}
-func (Nop) Hide()               {}
-func (Nop) Close()              {}
+func (Nop) Show(string)                  {}
+func (Nop) SetLevel(float64)             {}
+func (Nop) SetLang(string)               {}
+func (Nop) SetMode(Mode)                 {}
+func (Nop) SetTranscript(string, string) {}
+func (Nop) ShowDownload(string)          {}
+func (Nop) SetProgress(float64)          {}
+func (Nop) Toast(string)                 {}
+func (Nop) Hide()                        {}
+func (Nop) Close()                       {}
 
 var _ Indicator = Nop{}

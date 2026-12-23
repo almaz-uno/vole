@@ -26,6 +26,15 @@ type Recorder struct {
 
 // Start begins capture. A background goroutine reads the stream until Stop.
 func (r *Recorder) Start() error {
+	return r.StartStream(nil)
+}
+
+// StartStream begins capture and invokes onChunk (when non-nil) with an owned
+// copy of each raw 16 kHz mono s16le PCM block as it arrives from parec.
+// onChunk must not block indefinitely — callers should hand off to a buffered
+// channel so parec reading and VU-meter updates stay responsive. All audio is
+// still accumulated internally so Peak() and Stop() behave identically to Start.
+func (r *Recorder) StartStream(onChunk func(pcm16 []byte)) error {
 	r.mu.Lock()
 	r.buf = r.buf[:0]
 	r.level = 0
@@ -48,11 +57,11 @@ func (r *Recorder) Start() error {
 	if err := r.cmd.Start(); err != nil {
 		return fmt.Errorf("parec: %w", err)
 	}
-	go r.readLoop(stdout)
+	go r.readLoop(stdout, onChunk)
 	return nil
 }
 
-func (r *Recorder) readLoop(stdout io.ReadCloser) {
+func (r *Recorder) readLoop(stdout io.ReadCloser, onChunk func(pcm16 []byte)) {
 	defer close(r.done)
 	chunk := make([]byte, 4096)
 	for {
@@ -67,6 +76,11 @@ func (r *Recorder) readLoop(stdout io.ReadCloser) {
 				r.peak = lvl
 			}
 			r.mu.Unlock()
+			if onChunk != nil {
+				cp := make([]byte, n)
+				copy(cp, chunk[:n])
+				onChunk(cp)
+			}
 		}
 		if err != nil {
 			return

@@ -1,0 +1,78 @@
+package overlay
+
+import (
+	"strings"
+	"testing"
+	"unicode/utf8"
+)
+
+// monoMeasure is a deterministic 10px-per-rune metric so tests do not depend on
+// host TrueType fonts.
+func monoMeasure(s string) int {
+	return utf8.RuneCountInString(s) * 10
+}
+
+func lineText(ln styledLine) string {
+	var sb strings.Builder
+	for _, seg := range ln.segments {
+		sb.WriteString(seg.text)
+	}
+	return sb.String()
+}
+
+func TestLayoutTranscript_Empty(t *testing.T) {
+	lines, w := layoutTranscriptMeasure(monoMeasure, "   ", "\n\t", 200, 3)
+	if len(lines) != 0 || w != 0 {
+		t.Fatalf("expected empty layout, got %d lines, width %d", len(lines), w)
+	}
+}
+
+func TestLayoutTranscript_SingleLineConfirmedAndPending(t *testing.T) {
+	lines, w := layoutTranscriptMeasure(monoMeasure, "привет мир", " тест", 300, 3)
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 line, got %d", len(lines))
+	}
+	if got := lineText(lines[0]); got != "привет мир тест" {
+		t.Fatalf("unexpected text: %q", got)
+	}
+	if w != 150 {
+		t.Fatalf("expected width 150, got %d", w)
+	}
+	if len(lines[0].segments) != 2 || lines[0].segments[0].pending || !lines[0].segments[1].pending {
+		t.Fatalf("unexpected segments: %+v", lines[0].segments)
+	}
+}
+
+func TestLayoutTranscript_WrapsAndClipsToTailWithEllipsis(t *testing.T) {
+	// Each word is 4 runes (40px) + 10px space. maxTextW=100 fits two words per line.
+	text := "один дваа трии четр пять шест семь восм"
+	lines, w := layoutTranscriptMeasure(monoMeasure, text, "", 100, 2)
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 clipped lines, got %d", len(lines))
+	}
+	if !strings.HasPrefix(lineText(lines[0]), "… ") {
+		t.Fatalf("first visible line must start with ellipsis: %q", lineText(lines[0]))
+	}
+	if got := lineText(lines[1]); got != "семь восм" {
+		t.Fatalf("last line should keep the tail: %q", got)
+	}
+	if w > 100 {
+		t.Fatalf("width %d exceeded maxTextW 100", w)
+	}
+}
+
+func TestLayoutTranscript_BreaksOversizedWordByRunes(t *testing.T) {
+	lines, w := layoutTranscriptMeasure(monoMeasure, "abcdefghijkl", "", 50, 3)
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 wrapped lines, got %d", len(lines))
+	}
+	if got := lineText(lines[0]); got != "abcde" {
+		t.Fatalf("line 0 = %q", got)
+	}
+	if got := lineText(lines[2]); got != "kl" {
+		t.Fatalf("line 2 = %q", got)
+	}
+	if w > 50 {
+		t.Fatalf("width %d exceeded maxTextW 50", w)
+	}
+}

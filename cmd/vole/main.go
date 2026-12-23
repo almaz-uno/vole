@@ -181,13 +181,29 @@ func cmdOverlayTest() {
 	}
 	defer ov.Close()
 
+	words := []string{
+		"Streaming", "voice", "dictation", "preview", "below", "the", "vole",
+		"indicator:", "words", "appear", "live", "while", "you", "speak,",
+		"then", "flow", "into", "post-processing", "and", "paste.",
+	}
 	ov.Show("RU")
 	start := time.Now()
-	for time.Since(start) < 4*time.Second {
+	for time.Since(start) < 6*time.Second {
 		t := time.Since(start).Seconds()
-		ov.SetLevel(0.02 + 0.13*(0.5+0.5*math.Sin(t*6))) // simulated speech level
-		if t > 2.5 {
+		if t < 4.2 {
+			ov.SetLevel(0.02 + 0.13*(0.5+0.5*math.Sin(t*6))) // simulated speech level
+			n := int(t / 0.2)
+			if n > len(words) {
+				n = len(words)
+			}
+			if n > 0 {
+				ov.SetTranscript(strings.Join(words[:n], " "), "")
+			}
+		} else if t < 4.8 {
+			ov.SetLevel(0)
 			ov.SetMode(overlay.ModeProcessing)
+		} else {
+			ov.SetMode(overlay.ModePostProcessing)
 		}
 		time.Sleep(40 * time.Millisecond)
 	}

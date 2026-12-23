@@ -37,7 +37,11 @@ func (d *Daemon) setupIO(backend platform.Backend) {
 		d.ind = platform.Nop{}
 		return
 	}
-	if ov, err := overlay.New(); err != nil {
+	if ov, err := overlay.NewWithOptions(overlay.Options{
+		ShowTranscript: d.cfg.Overlay.Transcript,
+		MaxWidth:       d.cfg.Overlay.MaxWidth,
+		MaxLines:       d.cfg.Overlay.MaxLines,
+	}); err != nil {
 		fmt.Fprintln(os.Stderr, "vole daemon: overlay unavailable:", err)
 		d.ind = platform.Nop{}
 	} else {

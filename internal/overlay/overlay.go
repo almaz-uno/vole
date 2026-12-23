@@ -53,19 +53,36 @@ const (
 	toastDur    = 1900 * time.Millisecond
 	toastFade   = 1400 * time.Millisecond // the toast starts fading out after this
 	framePeriod = 33 * time.Millisecond
+
+	// Transcript card shown below the indicator pill when live text is present.
+	cardGap        = 6   // transparent vertical gap between the pill and the card
+	cardPadX       = 14  // horizontal padding inside the transcript card
+	cardPadY       = 9   // vertical padding inside the transcript card
+	cardMinW       = 260 // minimum card width once text appears
+	defaultMaxW    = 640 // default maximum card width (clamped to monitorW - 80)
+	defaultMaxLine = 3   // default maximum visible lines in the transcript card
+	monitorMargin  = 80  // keep at least this much horizontal margin on the monitor
 )
 
+// Options configures optional overlay behavior. Zero values use defaults.
+type Options struct {
+	ShowTranscript bool // render live transcript below the indicator pill
+	MaxWidth       int  // maximum width of the transcript card in pixels (<=0: default 640)
+	MaxLines       int  // maximum visible lines in the transcript card (<=0: default 3)
+}
+
 var (
-	colBG    = color.NRGBA{30, 30, 46, 235}
-	colRec   = color.NRGBA{229, 57, 53, 255}
-	colProc  = color.NRGBA{255, 179, 0, 255}
-	colPost  = color.NRGBA{33, 150, 243, 255} // blue — post-processing hook
-	colText  = color.NRGBA{239, 240, 241, 255}
-	colOK    = color.NRGBA{76, 175, 80, 255} // green check mark for the toast
-	colVUoff = color.NRGBA{58, 58, 78, 255}
-	colVUlo  = color.NRGBA{76, 175, 80, 255}
-	colVUmid = color.NRGBA{255, 193, 7, 255}
-	colVUhi  = color.NRGBA{229, 57, 53, 255}
+	colBG      = color.NRGBA{30, 30, 46, 235}
+	colRec     = color.NRGBA{229, 57, 53, 255}
+	colProc    = color.NRGBA{255, 179, 0, 255}
+	colPost    = color.NRGBA{33, 150, 243, 255} // blue — post-processing hook
+	colText    = color.NRGBA{239, 240, 241, 255}
+	colPending = color.NRGBA{166, 173, 200, 255} // muted — mutable streaming tail
+	colOK      = color.NRGBA{76, 175, 80, 255}   // green check mark for the toast
+	colVUoff   = color.NRGBA{58, 58, 78, 255}
+	colVUlo    = color.NRGBA{76, 175, 80, 255}
+	colVUmid   = color.NRGBA{255, 193, 7, 255}
+	colVUhi    = color.NRGBA{229, 57, 53, 255}
 
 	fontPaths = []string{
 		"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -74,7 +91,8 @@ var (
 	}
 )
 
-// Overlay is the managed indicator. Created with New, released with Close.
+// Overlay is the managed indicator. Created with New or NewWithOptions,
+// released with Close.
 type Overlay struct {
 	conn             *xgb.Conn
 	win              xproto.Window
@@ -82,11 +100,21 @@ type Overlay struct {
 	root             xproto.Window
 	depth            byte
 	face             font.Face
+	faceSmall        font.Face
 	screenW, screenH int
 	hasRandr         bool // RandR available → center on the monitor under the cursor
 
-	img *image.NRGBA
-	buf []byte
+	showTranscript bool
+	maxCardW       int
+	maxLines       int
+
+	// Owned exclusively by loop goroutine.
+	img          *image.NRGBA
+	buf          []byte
+	monX, monY   int
+	monW         int
+	peakW, peakH int // monotonic high-water size for the current dictation
+	curLines     []styledLine
 
 	mu        sync.Mutex
 	mode      Mode
@@ -96,13 +124,23 @@ type Overlay struct {
 	label     string  // download label (model name)
 	toastText string  // toast text (ModeToast)
 	toastAt   time.Time
+	confirmed string // finalized transcript prefix
+	pending   string // mutable streaming tail
+	txDirty   bool   // transcript changed since last layout
 
 	cmd  chan func()
 	quit chan struct{}
 }
 
-// New connects to the X server and creates a hidden ARGB indicator window.
+// New connects to the X server and creates a hidden ARGB indicator window with
+// default options (transcript preview enabled).
 func New() (*Overlay, error) {
+	return NewWithOptions(Options{ShowTranscript: true})
+}
+
+// NewWithOptions connects to the X server and creates a hidden ARGB indicator
+// window configured by opts.
+func NewWithOptions(opts Options) (*Overlay, error) {
 	conn, err := xgb.NewConn()
 	if err != nil {
 		return nil, err
@@ -142,14 +180,27 @@ func New() (*Overlay, error) {
 	gc, _ := xproto.NewGcontextId(conn)
 	xproto.CreateGC(conn, gc, xproto.Drawable(win), 0, nil)
 
+	maxW := opts.MaxWidth
+	if maxW <= 0 {
+		maxW = defaultMaxW
+	}
+	maxLn := opts.MaxLines
+	if maxLn <= 0 {
+		maxLn = defaultMaxLine
+	}
+
 	o := &Overlay{
 		conn: conn, win: win, gc: gc, root: screen.Root, depth: depth,
 		screenW: int(screen.WidthInPixels), screenH: int(screen.HeightInPixels),
-		hasRandr: randr.Init(conn) == nil, // for per-monitor centering on a multi-head X screen
-		img:      image.NewNRGBA(image.Rect(0, 0, winW, winH)),
-		buf:      make([]byte, winW*winH*4),
-		cmd:      make(chan func(), 8),
-		quit:     make(chan struct{}),
+		monW:           int(screen.WidthInPixels),
+		hasRandr:       randr.Init(conn) == nil, // for per-monitor centering on a multi-head X screen
+		showTranscript: opts.ShowTranscript,
+		maxCardW:       maxW,
+		maxLines:       maxLn,
+		img:            image.NewNRGBA(image.Rect(0, 0, winW, winH)),
+		buf:            make([]byte, winW*winH*4),
+		cmd:            make(chan func(), 8),
+		quit:           make(chan struct{}),
 	}
 	o.loadFont()
 	go o.loop()
@@ -173,6 +224,13 @@ func (o *Overlay) loadFont() {
 			continue
 		}
 		o.face = face
+		if small, err := opentype.NewFace(ft, &opentype.FaceOptions{
+			Size: 13.5, DPI: 96, Hinting: font.HintingFull,
+		}); err == nil {
+			o.faceSmall = small
+		} else {
+			o.faceSmall = face
+		}
 		return
 	}
 }
@@ -211,8 +269,31 @@ func (o *Overlay) Show(lang string) {
 	o.mode = ModeRecording
 	o.lang = lang
 	o.level = 0
+	o.confirmed = ""
+	o.pending = ""
+	o.txDirty = false
 	o.mu.Unlock()
-	o.cmd <- func() { o.show(winW, winH) }
+	o.cmd <- func() {
+		o.peakW, o.peakH = 0, 0
+		o.curLines = nil
+		o.show(winW, winH)
+	}
+}
+
+// SetTranscript updates the live transcript displayed below the indicator pill.
+// Non-blocking: the loop goroutine re-lays out and resizes the window on its
+// next tick so high-frequency streaming updates cannot stall the caller.
+func (o *Overlay) SetTranscript(confirmed, pending string) {
+	if !o.showTranscript {
+		return
+	}
+	o.mu.Lock()
+	if o.confirmed != confirmed || o.pending != pending {
+		o.confirmed = confirmed
+		o.pending = pending
+		o.txDirty = true
+	}
+	o.mu.Unlock()
 }
 
 // SetLevel updates the signal level [0,1] for the VU meter.
@@ -271,8 +352,15 @@ func (o *Overlay) Toast(text string) {
 func (o *Overlay) Hide() {
 	o.mu.Lock()
 	o.mode = ModeHidden
+	o.confirmed = ""
+	o.pending = ""
+	o.txDirty = false
 	o.mu.Unlock()
-	o.cmd <- func() { xproto.UnmapWindow(o.conn, o.win) }
+	o.cmd <- func() {
+		o.peakW, o.peakH = 0, 0
+		o.curLines = nil
+		xproto.UnmapWindow(o.conn, o.win)
+	}
 }
 
 // Close hides the window and closes the connection.
@@ -283,23 +371,30 @@ func (o *Overlay) Close() {
 }
 
 // show resizes the backing image/window to w×h, centers it near the top of the
-// screen, maps it above other windows, and draws the current state. Runs on the
-// loop goroutine (it touches conn and img/buf).
+// monitor under the pointer, maps it above other windows, and draws the current
+// state. Runs on the loop goroutine (it touches conn and img/buf).
 func (o *Overlay) show(w, h int) {
-	o.resizeBuf(w, h)
-	mx, my, mw, _ := o.currentMonitor()
-	x := mx + (mw-w)/2
-	if x < mx {
-		x = mx
-	}
-	y := my + topMargin
-	xproto.ConfigureWindow(o.conn, o.win,
-		xproto.ConfigWindowX|xproto.ConfigWindowY|xproto.ConfigWindowWidth|xproto.ConfigWindowHeight,
-		[]uint32{uint32(x), uint32(y), uint32(w), uint32(h)})
+	o.monX, o.monY, o.monW, _ = o.currentMonitor()
+	o.resizeAndCenter(w, h)
 	xproto.MapWindow(o.conn, o.win)
 	xproto.ConfigureWindow(o.conn, o.win,
 		xproto.ConfigWindowStackMode, []uint32{xproto.StackModeAbove})
 	o.draw()
+}
+
+// resizeAndCenter updates the backing buffer and repositions the window centered
+// on the active monitor. Keeps the top-center anchor invariant so the indicator
+// pill does not shift horizontally as the transcript card widens below it.
+func (o *Overlay) resizeAndCenter(w, h int) {
+	o.resizeBuf(w, h)
+	x := o.monX + (o.monW-w)/2
+	if x < o.monX {
+		x = o.monX
+	}
+	y := o.monY + topMargin
+	xproto.ConfigureWindow(o.conn, o.win,
+		xproto.ConfigWindowX|xproto.ConfigWindowY|xproto.ConfigWindowWidth|xproto.ConfigWindowHeight,
+		[]uint32{uint32(x), uint32(y), uint32(w), uint32(h)})
 }
 
 // currentMonitor returns the geometry of the monitor under the mouse pointer —
@@ -360,36 +455,123 @@ func (o *Overlay) draw() {
 	o.mu.Lock()
 	mode, lang, level, progress, label := o.mode, o.lang, o.level, o.progress, o.label
 	toastText, toastAt := o.toastText, o.toastAt
+	confirmed, pending, txDirty := o.confirmed, o.pending, o.txDirty
+	if txDirty {
+		o.txDirty = false
+	}
 	o.mu.Unlock()
+
+	if txDirty && mode != ModeToast && mode != ModeDownloading && mode != ModeHidden {
+		o.relayoutTranscript(confirmed, pending)
+	}
 
 	w, h := o.img.Rect.Dx(), o.img.Rect.Dy()
 	clear(o.img.Pix) // transparent canvas
 
-	// the toast fades its whole panel out over its last stretch
-	fade := 1.0
-	if mode == ModeToast {
+	switch mode {
+	case ModeDownloading:
+		fillRoundRect(o.img, 0, 0, w, h, radius, colBG)
+		o.drawDownload(label, progress)
+	case ModeToast:
+		// the toast fades its whole panel out over its last stretch
+		fade := 1.0
 		if el := time.Since(toastAt); el > toastFade {
 			fade = clamp(1-float64(el-toastFade)/float64(toastDur-toastFade), 0, 1)
 		}
-	}
-	bg := colBG
-	bg.A = uint8(float64(bg.A) * fade)
-	fillRoundRect(o.img, 0, 0, w, h, radius, bg)
-
-	switch mode {
-	case ModeDownloading:
-		o.drawDownload(label, progress)
-	case ModeToast:
+		bg := colBG
+		bg.A = uint8(float64(bg.A) * fade)
+		fillRoundRect(o.img, 0, 0, w, h, radius, bg)
 		o.drawToast(w, h, toastText, fade)
-	default: // recording / processing
-		o.drawRecording(lang, level, mode)
+	default: // recording / processing / post-processing
+		// Draw the indicator pill centered at the top so widening the card below
+		// never shifts the pill on screen.
+		pillX := (w - winW) / 2
+		if pillX < 0 {
+			pillX = 0
+		}
+		fillRoundRect(o.img, pillX, 0, winW, winH, radius, colBG)
+		o.drawRecording(pillX, lang, level, mode)
+		if len(o.curLines) > 0 && h > winH+cardGap {
+			cardY := winH + cardGap
+			cardH := h - cardY
+			fillRoundRect(o.img, 0, cardY, w, cardH, radius, colBG)
+			o.drawTranscript(cardY, cardH)
+		}
 	}
 
 	o.flush()
 }
 
-// drawRecording renders the status icon, the VU meter, and the language label.
-func (o *Overlay) drawRecording(lang string, level float64, mode Mode) {
+// relayoutTranscript wraps confirmed+pending into visible lines and resizes the
+// overlay window when the card dimensions change. Within one dictation the size
+// grows monotonically (reset on Show/Hide) so the card never jitters as words
+// arrive; clearing the text shrinks back to the compact pill.
+func (o *Overlay) relayoutTranscript(confirmed, pending string) {
+	face := o.faceSmall
+	if face == nil {
+		face = o.face
+	}
+	if !o.showTranscript || face == nil || (strings.TrimSpace(confirmed) == "" && strings.TrimSpace(pending) == "") {
+		o.curLines = nil
+		o.peakW, o.peakH = 0, 0
+		if o.img.Rect.Dx() != winW || o.img.Rect.Dy() != winH {
+			o.resizeAndCenter(winW, winH)
+		}
+		return
+	}
+
+	effMaxW := o.maxCardW
+	if o.monW > monitorMargin+cardMinW && effMaxW > o.monW-monitorMargin {
+		effMaxW = o.monW - monitorMargin
+	}
+	if effMaxW < cardMinW {
+		effMaxW = cardMinW
+	}
+
+	lines, usedW := layoutTranscript(face, confirmed, pending, effMaxW-2*cardPadX, o.maxLines)
+	o.curLines = lines
+	if len(lines) == 0 {
+		o.peakW, o.peakH = 0, 0
+		if o.img.Rect.Dx() != winW || o.img.Rect.Dy() != winH {
+			o.resizeAndCenter(winW, winH)
+		}
+		return
+	}
+
+	cardW := usedW + 2*cardPadX
+	if cardW < cardMinW {
+		cardW = cardMinW
+	}
+	if cardW > effMaxW {
+		cardW = effMaxW
+	}
+	w := cardW
+	if w < winW {
+		w = winW
+	}
+	lineH := transcriptLineHeight(face)
+	cardH := len(lines)*lineH + 2*cardPadY
+	h := winH + cardGap + cardH
+
+	if w < o.peakW {
+		w = o.peakW
+	} else {
+		o.peakW = w
+	}
+	if h < o.peakH {
+		h = o.peakH
+	} else {
+		o.peakH = h
+	}
+
+	if o.img.Rect.Dx() != w || o.img.Rect.Dy() != h {
+		o.resizeAndCenter(w, h)
+	}
+}
+
+// drawRecording renders the status icon, the VU meter, and the language label
+// inside the indicator pill starting at pillX.
+func (o *Overlay) drawRecording(pillX int, lang string, level float64, mode Mode) {
 	// status icon on the left
 	icon := colRec
 	if mode == ModeProcessing {
@@ -397,7 +579,7 @@ func (o *Overlay) drawRecording(lang string, level float64, mode Mode) {
 	} else if mode == ModePostProcessing {
 		icon = colPost
 	}
-	fillCircle(o.img, 25, winH/2, 7.5, icon)
+	fillCircle(o.img, pillX+25, winH/2, 7.5, icon)
 
 	// VU meter
 	filled := int(clamp(level*levelGain, 0, 1) * vuSegments)
@@ -414,17 +596,261 @@ func (o *Overlay) drawRecording(lang string, level float64, mode Mode) {
 				c = colVUlo
 			}
 		}
-		fillRoundRect(o.img, vx+i*(segW+gap), vy, segW, segH, 1.5, c)
+		fillRoundRect(o.img, pillX+vx+i*(segW+gap), vy, segW, segH, 1.5, c)
 	}
 
 	// language label
 	if o.face != nil && lang != "" {
 		d := font.Drawer{
 			Dst: o.img, Src: image.NewUniform(colText), Face: o.face,
-			Dot: fixed.P(146, 30),
+			Dot: fixed.P(pillX+146, 30),
 		}
 		d.DrawString(strings.ToUpper(lang))
 	}
+}
+
+// drawTranscript renders the wrapped transcript lines inside the card below
+// the indicator pill.
+func (o *Overlay) drawTranscript(cardY, cardH int) {
+	face := o.faceSmall
+	if face == nil {
+		face = o.face
+	}
+	if face == nil || len(o.curLines) == 0 {
+		return
+	}
+	m := face.Metrics()
+	lineH := transcriptLineHeight(face)
+	blockH := len(o.curLines) * lineH
+	startY := cardY + (cardH-blockH)/2 + m.Ascent.Ceil()
+	for i, ln := range o.curLines {
+		dot := fixed.P(cardPadX, startY+i*lineH)
+		for _, seg := range ln.segments {
+			col := colText
+			if seg.pending {
+				col = colPending
+			}
+			d := font.Drawer{
+				Dst: o.img, Src: image.NewUniform(col), Face: face, Dot: dot,
+			}
+			d.DrawString(seg.text)
+			dot = d.Dot
+		}
+	}
+}
+
+// --- transcript line wrapping ---
+
+type styledSeg struct {
+	text    string
+	pending bool
+}
+
+type styledLine struct {
+	segments []styledSeg
+	width    int
+}
+
+func transcriptLineHeight(face font.Face) int {
+	h := face.Metrics().Height.Ceil() + 3
+	if h < 18 {
+		h = 18
+	}
+	return h
+}
+
+// layoutTranscript wraps confirmed and pending text to maxTextW pixels using
+// face and returns at most maxLines trailing lines along with the maximum line
+// width in pixels. When earlier lines are clipped, the first visible line is
+// prefixed with "… ".
+func layoutTranscript(face font.Face, confirmed, pending string, maxTextW, maxLines int) ([]styledLine, int) {
+	if maxTextW <= 0 {
+		maxTextW = 100
+	}
+	if maxLines <= 0 {
+		maxLines = defaultMaxLine
+	}
+	measure := func(s string) int {
+		return font.MeasureString(face, s).Ceil()
+	}
+	return layoutTranscriptMeasure(measure, confirmed, pending, maxTextW, maxLines)
+}
+
+// layoutTranscriptMeasure is the pure, font-independent wrapping core (tested
+// directly without requiring a system TTF file).
+func layoutTranscriptMeasure(measure func(string) int, confirmed, pending string, maxTextW, maxLines int) ([]styledLine, int) {
+	tokens := tokenizeStyled(confirmed, pending)
+	if len(tokens) == 0 {
+		return nil, 0
+	}
+
+	var lines []styledLine
+	var cur styledLine
+
+	flush := func() {
+		if len(cur.segments) > 0 {
+			lines = append(lines, cur)
+			cur = styledLine{}
+		}
+	}
+	appendSeg := func(text string, isPending bool, w int) {
+		if text == "" {
+			return
+		}
+		if n := len(cur.segments); n > 0 && cur.segments[n-1].pending == isPending {
+			cur.segments[n-1].text += text
+		} else {
+			cur.segments = append(cur.segments, styledSeg{text: text, pending: isPending})
+		}
+		cur.width += w
+	}
+
+	for _, tok := range tokens {
+		if tok.isSpace {
+			// Ignore leading whitespace on a fresh line.
+			if len(cur.segments) == 0 {
+				continue
+			}
+			w := measure(" ")
+			if cur.width+w <= maxTextW {
+				appendSeg(" ", tok.pending, w)
+			} else {
+				flush()
+			}
+			continue
+		}
+
+		w := measure(tok.text)
+		if cur.width > 0 && cur.width+w > maxTextW {
+			// Trim trailing space before wrapping.
+			trimTrailingSpace(&cur, measure)
+			flush()
+		}
+		if w <= maxTextW {
+			appendSeg(tok.text, tok.pending, w)
+			continue
+		}
+
+		// Oversized single token (e.g. a long URL): break by runes.
+		var chunk []rune
+		for _, r := range tok.text {
+			cand := string(append(chunk, r))
+			cw := measure(cand)
+			if len(chunk) > 0 && cur.width+cw > maxTextW {
+				part := string(chunk)
+				appendSeg(part, tok.pending, measure(part))
+				flush()
+				chunk = []rune{r}
+			} else {
+				chunk = append(chunk, r)
+			}
+		}
+		if len(chunk) > 0 {
+			part := string(chunk)
+			appendSeg(part, tok.pending, measure(part))
+		}
+	}
+	trimTrailingSpace(&cur, measure)
+	flush()
+
+	if len(lines) == 0 {
+		return nil, 0
+	}
+
+	clipped := false
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+		clipped = true
+	}
+	if clipped {
+		prefix := "… "
+		pw := measure(prefix)
+		first := &lines[0]
+		// Prepend ellipsis and drop leading runes from the first line if needed
+		// so the combined width stays within maxTextW.
+		for first.width+pw > maxTextW && len(first.segments) > 0 {
+			seg := &first.segments[0]
+			rs := []rune(seg.text)
+			if len(rs) <= 1 {
+				first.segments = first.segments[1:]
+			} else {
+				seg.text = string(rs[1:])
+			}
+			first.width = measureLine(first.segments, measure)
+		}
+		first.segments = append([]styledSeg{{text: prefix, pending: false}}, first.segments...)
+		first.width = measureLine(first.segments, measure)
+	}
+
+	maxW := 0
+	for _, ln := range lines {
+		if ln.width > maxW {
+			maxW = ln.width
+		}
+	}
+	return lines, maxW
+}
+
+type styledToken struct {
+	text    string
+	pending bool
+	isSpace bool
+}
+
+// tokenizeStyled splits confirmed and pending into alternating non-space words
+// and collapsed single-space separators, preserving each token's pending flag.
+func tokenizeStyled(confirmed, pending string) []styledToken {
+	var out []styledToken
+	emitRun := func(s string, isPending bool) {
+		var word []rune
+		flushWord := func() {
+			if len(word) > 0 {
+				out = append(out, styledToken{text: string(word), pending: isPending})
+				word = word[:0]
+			}
+		}
+		for _, r := range s {
+			if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
+				flushWord()
+				if len(out) > 0 && !out[len(out)-1].isSpace {
+					out = append(out, styledToken{text: " ", pending: isPending, isSpace: true})
+				}
+				continue
+			}
+			word = append(word, r)
+		}
+		flushWord()
+	}
+	emitRun(confirmed, false)
+	emitRun(pending, true)
+	for len(out) > 0 && out[len(out)-1].isSpace {
+		out = out[:len(out)-1]
+	}
+	return out
+}
+
+func trimTrailingSpace(ln *styledLine, measure func(string) int) {
+	for len(ln.segments) > 0 {
+		last := &ln.segments[len(ln.segments)-1]
+		trimmed := strings.TrimRight(last.text, " ")
+		if trimmed == last.text {
+			return
+		}
+		if trimmed == "" {
+			ln.segments = ln.segments[:len(ln.segments)-1]
+		} else {
+			last.text = trimmed
+		}
+		ln.width = measureLine(ln.segments, measure)
+	}
+}
+
+func measureLine(segs []styledSeg, measure func(string) int) int {
+	var sb strings.Builder
+	for _, s := range segs {
+		sb.WriteString(s.text)
+	}
+	return measure(sb.String())
 }
 
 // drawToast renders a green check mark and the confirmation text, faded by [0,1].

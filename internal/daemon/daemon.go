@@ -10,14 +10,18 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
+	"github.com/almaz-uno/vole/internal/asr"
 	"github.com/almaz-uno/vole/internal/audio"
+	"github.com/almaz-uno/vole/internal/audiocpp"
 	"github.com/almaz-uno/vole/internal/config"
 	"github.com/almaz-uno/vole/internal/history"
 	"github.com/almaz-uno/vole/internal/models"
@@ -47,8 +51,10 @@ type Daemon struct {
 
 	englishInput atomic.Bool // English-input runtime toggle (tray checkbox); overrides base/shift language and disables translate-mode while on; resets to cfg.EnglishInput on restart
 
-	ctx        *whisper.Context
-	modelReady chan struct{} // closed once the model is loaded
+	ctx          *whisper.Context    // batch whisper backend (asr.engine == "whisper")
+	streamEng    asr.StreamingEngine // streaming backend (asr.engine == "audiocpp")
+	activeStream asr.StreamSession   // guarded by mu; active streaming session while recording
+	modelReady   chan struct{}       // closed once the configured ASR engine is ready
 
 	ind       platform.Indicator // overlay (X11) or Nop (Wayland tray-only); never nil
 	inj       platform.Injector  // text injection backend; never nil
@@ -88,8 +94,9 @@ type job struct {
 	samples []float32
 	peak    float64
 	lang    string
-	byClick bool // started by a tray click → clipboard only, no paste
-	merge   bool // recording began while an earlier dictation was in flight → continue its text
+	byClick bool              // started by a tray click → clipboard only, no paste
+	merge   bool              // recording began while an earlier dictation was in flight → continue its text
+	stream  asr.StreamSession // non-nil for streaming dictations (CloseAudio already called on stop)
 }
 
 // textJob is a transcript handed from the transcribe stage to the post-process
@@ -173,7 +180,10 @@ func Run(version string) error {
 	if cfg.PostProcess != "" {
 		onMerge = d.toggleMerge
 	}
-	d.tr = tray.Run(d.toggleEnabled, func() { os.Exit(0) }, d.toggleRecording, d.pasteHistory, cfg.HistorySize, onAutoPaste, cfg.AutoPaste, onPostProcess, d.postOn.Load(), onEnglishInput, d.englishInput.Load(), onMerge, d.merge.Load(), d.version)
+	d.tr = tray.Run(d.toggleEnabled, func() {
+		d.closeEngines()
+		os.Exit(0)
+	}, d.toggleRecording, d.pasteHistory, cfg.HistorySize, onAutoPaste, cfg.AutoPaste, onPostProcess, d.postOn.Load(), onEnglishInput, d.englishInput.Load(), onMerge, d.merge.Load(), d.version)
 	d.hist.OnChange(func(entries []history.Entry) {
 		texts := make([]string, len(entries))
 		for i, e := range entries {
@@ -193,14 +203,41 @@ func Run(version string) error {
 		}
 	}()
 
-	// load the model in the background — the socket already accepts commands
+	// initialize the configured ASR backend in the background — the socket already accepts commands
+	go d.initEngine()
+	defer d.closeEngines()
+
+	// Graceful shutdown on SIGINT/SIGTERM so managed helper processes (e.g.
+	// audiocpp_server) and the unix socket are cleaned up.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 	go func() {
+		<-sigCh
+		ln.Close()
+	}()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return err
+		}
+		d.handle(conn)
+	}
+}
+
+func (d *Daemon) initEngine() {
+	switch strings.ToLower(strings.TrimSpace(d.cfg.ASR.Engine)) {
+	case "", "whisper":
 		if err := d.ensureModels(); err != nil {
 			fmt.Fprintln(os.Stderr, "vole daemon:", err)
 			notify("🎤 vole", "model download failed")
 			os.Exit(1)
 		}
-		ctx, err := whisper.New(cfg.Model, true, cfg.VAD, cfg.VADThreshold)
+		ctx, err := whisper.New(d.cfg.Model, true, d.cfg.VAD, d.cfg.VADThreshold)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "vole daemon:", err)
 			notify("🎤 vole", "model loading failed")
@@ -209,19 +246,53 @@ func Run(version string) error {
 		d.ctx = ctx
 		close(d.modelReady)
 		notify("🎤 vole", "large-v3 model loaded (GPU) — ready")
-	}()
-	defer func() {
-		if d.ctx != nil {
-			d.ctx.Close()
-		}
-	}()
-
-	for {
-		conn, err := ln.Accept()
+	case "audiocpp":
+		ac := d.cfg.ASR.AudioCPP
+		eng, err := audiocpp.New(audiocpp.Config{
+			URL:             ac.URL,
+			Model:           ac.Model,
+			FutureContextMs: ac.FutureContextMs,
+			Head:            ac.Head,
+			ServerBin:       ac.ServerBin,
+			ModelPath:       ac.ModelPath,
+			Backend:         ac.Backend,
+			Threads:         ac.Threads,
+		})
 		if err != nil {
-			return err
+			fmt.Fprintln(os.Stderr, "vole daemon:", err)
+			notify("🎤 vole", "audiocpp startup failed")
+			os.Exit(1)
 		}
-		d.handle(conn)
+		d.mu.Lock()
+		d.streamEng = eng
+		d.mu.Unlock()
+		<-eng.Ready()
+		close(d.modelReady)
+		fmt.Fprintf(os.Stderr, "[vole] streaming ASR ready: %s\n", eng.Name())
+		notify("🎤 vole", eng.Name()+" streaming — ready")
+	default:
+		fmt.Fprintf(os.Stderr, "vole daemon: unknown asr.engine %q\n", d.cfg.ASR.Engine)
+		notify("🎤 vole", "unknown asr.engine: "+d.cfg.ASR.Engine)
+		os.Exit(1)
+	}
+}
+
+func (d *Daemon) closeEngines() {
+	d.mu.Lock()
+	se := d.streamEng
+	d.streamEng = nil
+	st := d.activeStream
+	d.activeStream = nil
+	d.mu.Unlock()
+	if st != nil {
+		st.Cancel()
+	}
+	if se != nil {
+		se.Close()
+	}
+	if d.ctx != nil {
+		d.ctx.Close()
+		d.ctx = nil
 	}
 }
 
@@ -283,13 +354,42 @@ func (d *Daemon) start(lang string, byClick bool) {
 	if !d.enabled || d.recording {
 		return // disabled in the tray, or idempotent (key autorepeat)
 	}
-	if err := d.rec.Start(); err != nil {
+
+	var stream asr.StreamSession
+	var onChunk func([]byte)
+	if strings.EqualFold(strings.TrimSpace(d.cfg.ASR.Engine), "audiocpp") {
+		select {
+		case <-d.modelReady:
+		default:
+			fmt.Fprintln(os.Stderr, "vole daemon: audiocpp engine is still starting — ignoring press")
+			return
+		}
+		if d.streamEng == nil {
+			fmt.Fprintln(os.Stderr, "vole daemon: audiocpp engine unavailable")
+			return
+		}
+		st, err := d.streamEng.StartStream(context.Background(), asr.StreamOpts{})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "vole daemon: start stream:", err)
+			return
+		}
+		stream = st
+		onChunk = func(pcm16 []byte) {
+			_ = st.WritePCM(pcm16)
+		}
+	}
+
+	if err := d.rec.StartStream(onChunk); err != nil {
+		if stream != nil {
+			stream.Cancel()
+		}
 		fmt.Fprintln(os.Stderr, "vole daemon: start:", err)
 		return
 	}
 	d.lang = lang
 	d.recording = true
 	d.byClick = byClick
+	d.activeStream = stream
 	// Merge decision is made HERE, when recording starts: what matters is that the
 	// user began speaking again while the previous dictation had not landed yet.
 	// Deciding later (once this recording is transcribed) would be too late — by
@@ -302,11 +402,45 @@ func (d *Daemon) start(lang string, byClick bool) {
 	// there would wrongly begin a new text.
 	d.mergeNext = d.merge.Load() && d.claimMerge()
 
+	mergePrefix := ""
+	if d.mergeNext {
+		d.carryMu.Lock()
+		if d.carryLang == lang {
+			mergePrefix = strings.TrimSpace(d.carry)
+		}
+		d.carryMu.Unlock()
+	}
+
 	d.ind.Show(lang)
+	if mergePrefix != "" {
+		d.ind.SetTranscript(mergePrefix, "")
+	}
+	if stream != nil {
+		go d.pumpStreamOverlay(stream, mergePrefix)
+	}
 	d.levelStop = make(chan struct{})
 	go d.feedLevel(d.levelStop)
 	if d.tr != nil {
 		d.tr.SetState(tray.StateRecording)
+	}
+}
+
+// pumpStreamOverlay forwards live transcript deltas from an active stream to
+// the indicator overlay. Stops cleanly when the stream ends or is canceled.
+func (d *Daemon) pumpStreamOverlay(st asr.StreamSession, prefix string) {
+	for ev := range st.Events() {
+		if ev.Final {
+			continue // transcribe() updates the final (possibly merged) text
+		}
+		confirmed := ev.Confirmed
+		if prefix != "" {
+			if trimmed := strings.TrimLeft(confirmed, " "); trimmed != "" {
+				confirmed = prefix + " " + trimmed
+			} else {
+				confirmed = prefix
+			}
+		}
+		d.ind.SetTranscript(confirmed, ev.Pending)
 	}
 }
 
@@ -462,8 +596,10 @@ func (d *Daemon) stop(lang string) {
 	}
 	samples := d.rec.Stop()
 	peak := d.rec.Peak()
+	stream := d.activeStream
+	d.activeStream = nil
 	d.recording = false
-	j := job{samples: samples, peak: peak, byClick: d.byClick, merge: d.mergeNext}
+	j := job{samples: samples, peak: peak, byClick: d.byClick, merge: d.mergeNext, stream: stream}
 	if lang != "" {
 		d.lang = lang
 	}
@@ -482,11 +618,19 @@ func (d *Daemon) stop(lang string) {
 	d.saveRawRecording(j.samples)
 	if j.peak < d.cfg.SilenceThreshold {
 		fmt.Fprintf(os.Stderr, "[vole] silence: peak=%.4f, %.1fs audio — skipping\n", j.peak, audioSec)
+		if j.stream != nil {
+			j.stream.Cancel()
+		}
 		if j.merge {
 			d.withdrawMerge() // nothing to merge after all — let the pending text land
 		}
 		d.setIdleIfDrained() // silence / empty press — don't inject hallucinations
 		return
+	}
+	if j.stream != nil {
+		// Signal EOF immediately so the streaming server starts flushing its
+		// short tail right away, before the worker even dequeues j.
+		_ = j.stream.CloseAudio()
 	}
 
 	d.pending.Add(1)
@@ -500,6 +644,9 @@ func (d *Daemon) stop(lang string) {
 		// Backlog full: drop rather than block the hotkey path (blocking here would
 		// stall the X event loop and re-create the very problem the queue fixes).
 		d.pending.Add(-1)
+		if j.stream != nil {
+			j.stream.Cancel()
+		}
 		if j.merge {
 			d.withdrawMerge()
 		}
@@ -556,6 +703,16 @@ func (d *Daemon) setModeIfNotRecording(m platform.Mode) {
 	d.ind.SetMode(m)
 }
 
+func (d *Daemon) setTranscriptIfNotRecording(confirmed, pending string) {
+	d.mu.Lock()
+	recording := d.recording
+	d.mu.Unlock()
+	if recording {
+		return
+	}
+	d.ind.SetTranscript(confirmed, pending)
+}
+
 func (d *Daemon) setIdleIfDrained() {
 	if d.pending.Load() > 0 {
 		return
@@ -581,36 +738,62 @@ func (d *Daemon) transcribe(j job) (textJob, bool) {
 
 	<-d.modelReady // wait for the model to load if it is still loading
 	t0 := time.Now()
-	// Translate mode: the alt/shift language (dictate-alt) turns speech into
-	// English. whisper's own translate task is unreliable on the turbo model, and
-	// so is its language auto-detection with VAD (both return empty), so instead we
-	// transcribe with the PRIMARY language pinned (the "dictate" language — e.g.
-	// Russian, which is what the user actually speaks) and hand the clean source
-	// transcript to the post-process LLM to translate to English. In that mode we
-	// seed no initial_prompt (an English seed corrupts a non-English transcript,
-	// and a stale non-English en-history entry would corrupt it too) and the
-	// translate step runs the post-process script with VOLE_PP_TRANSLATE=1 — the
-	// script switches from repair to translate. Otherwise seed whisper with the
-	// previous same-language dictation to steady short, ambiguous phrases.
 	translateMode := d.cfg.Translate && d.cfg.Hotkey.LangShift == "en" && j.lang == "en" && !d.englishInput.Load()
-	transcribeLang := j.lang
-	prompt := ""
-	if translateMode {
-		transcribeLang = d.cfg.Hotkey.Lang // pin the primary language (auto-detect returns empty on the turbo model)
-	} else {
-		prompt = d.whisperPrompt(j.lang)
-	}
-	text, err := d.ctx.Transcribe(samples, transcribeLang, threads, prompt)
-	dur := time.Since(t0)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "vole daemon: transcribe:", err)
-		if j.merge {
-			d.withdrawMerge() // this dictation will never merge — release the pending text
+
+	var (
+		text string
+		err  error
+	)
+	if j.stream != nil {
+		text, err = j.stream.Result()
+		dur := time.Since(t0)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "vole daemon: stream transcribe:", err)
+			if j.merge {
+				d.withdrawMerge()
+			}
+			return textJob{}, false
 		}
-		return textJob{}, false
+		fmt.Fprintf(os.Stderr, "[vole] %s | audio %.1fs | stream flush in %.3fs | peak=%.3f | %q\n",
+			j.lang, audioSec, dur.Seconds(), peak, text)
+	} else {
+		if d.ctx == nil {
+			fmt.Fprintln(os.Stderr, "vole daemon: whisper context unavailable")
+			if j.merge {
+				d.withdrawMerge()
+			}
+			return textJob{}, false
+		}
+		// Translate mode: the alt/shift language (dictate-alt) turns speech into
+		// English. whisper's own translate task is unreliable on the turbo model, and
+		// so is its language auto-detection with VAD (both return empty), so instead we
+		// transcribe with the PRIMARY language pinned (the "dictate" language — e.g.
+		// Russian, which is what the user actually speaks) and hand the clean source
+		// transcript to the post-process LLM to translate to English. In that mode we
+		// seed no initial_prompt (an English seed corrupts a non-English transcript,
+		// and a stale non-English en-history entry would corrupt it too) and the
+		// translate step runs the post-process script with VOLE_PP_TRANSLATE=1 — the
+		// script switches from repair to translate. Otherwise seed whisper with the
+		// previous same-language dictation to steady short, ambiguous phrases.
+		transcribeLang := j.lang
+		prompt := ""
+		if translateMode {
+			transcribeLang = d.cfg.Hotkey.Lang // pin the primary language (auto-detect returns empty on the turbo model)
+		} else {
+			prompt = d.whisperPrompt(j.lang)
+		}
+		text, err = d.ctx.Transcribe(samples, transcribeLang, threads, prompt)
+		dur := time.Since(t0)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "vole daemon: transcribe:", err)
+			if j.merge {
+				d.withdrawMerge() // this dictation will never merge — release the pending text
+			}
+			return textJob{}, false
+		}
+		fmt.Fprintf(os.Stderr, "[vole] %s | audio %.1fs | transcribed in %.2fs | peak=%.3f | %q\n",
+			j.lang, audioSec, dur.Seconds(), peak, text)
 	}
-	fmt.Fprintf(os.Stderr, "[vole] %s | audio %.1fs | transcribed in %.2fs | peak=%.3f | %q\n",
-		j.lang, audioSec, dur.Seconds(), peak, text)
 	// Merge mode: this dictation continues one whose text has not landed yet —
 	// append to the pending raw transcript so the whole thing is post-processed
 	// again. This happens here, in the transcribe stage, because that is where we
@@ -619,6 +802,9 @@ func (d *Daemon) transcribe(j job) (textJob, bool) {
 	// text is ever injected. Carry is cleared after injection, which ends the
 	// cycle: a dictation started after that begins a new text.
 	text, epoch := d.mergeCarry(text, j.lang, j.merge)
+	if text != "" {
+		d.setTranscriptIfNotRecording(text, "")
+	}
 	return textJob{text: text, lang: j.lang, byClick: j.byClick, translateMode: translateMode, epoch: epoch}, true
 }
 
@@ -861,7 +1047,10 @@ func (d *Daemon) cancelProcessing() {
 	// Drop the backlog first, so the worker does not pick up the next job.
 	for {
 		select {
-		case <-d.jobs:
+		case j := <-d.jobs:
+			if j.stream != nil {
+				j.stream.Cancel()
+			}
 			d.pending.Add(-1)
 			continue
 		default:

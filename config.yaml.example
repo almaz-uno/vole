@@ -94,6 +94,32 @@ history_size: 256
 model: ~/.local/share/dictation/whisper.cpp/models/ggml-large-v3.bin
 vad: ~/.local/share/dictation/whisper.cpp/models/ggml-silero-v5.1.2.bin
 
+# Speech-recognition engine:
+#   whisper   (default) offline whisper.cpp over Vulkan GPU
+#   audiocpp  streaming ASR (e.g. GigaAM-v4 RNN-T) via audiocpp_server HTTP/SSE.
+#             Live text streams into the overlay while recording; on release the
+#             final transcript flows through the normal post-process/inject path.
+# Override with VOLE_ASR_ENGINE / VOLE_AUDIOCPP_URL.
+# asr:
+#   engine: whisper
+#   audiocpp:
+#     url: http://127.0.0.1:8080   # or unix:/run/user/1000/vole-audiocpp.sock
+#     model: gigaam-v4
+#     future_context_ms: 320       # 160 | 320 | 640
+#     head: e2e                    # e2e (punctuation/case) | raw
+#     # Optional managed subprocess (leave server_bin empty to connect to an
+#     # externally managed audiocpp_server, e.g. a systemd --user service):
+#     # server_bin: ~/.local/bin/audiocpp_server
+#     # model_path: ~/.local/share/dictation/gigaam/gigaam-v4-rnnt-q8_0.gguf
+#     # backend: cpu               # cpu (default, 0 VRAM) | vulkan
+#     # threads: 6
+
+# X11 floating overlay: live transcript card rendered below the indicator pill.
+# overlay:
+#   transcript: true
+#   max_width: 640
+#   max_lines: 3
+
 # Daemon unix socket (defaults to $XDG_RUNTIME_DIR/vole.sock).
 # socket: /run/user/1000/vole.sock
 

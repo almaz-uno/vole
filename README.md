@@ -42,7 +42,9 @@ be inconvenient).
 - An SNI tray host for the tray icon (e.g. lxqt-panel; KDE Plasma hosts SNI natively).
 - **X11**: a compositor for overlay transparency.
 - **Wayland**: a GlobalShortcuts portal (KWin/Plasma 5.27+) for push-to-talk;
-  KDE Klipper for the clipboard; and Xwayland for the paste keystroke.
+  `zwlr_layer_shell_v1` (KWin / wlroots) for the floating overlay (falls back to
+  tray-only if unsupported); KDE Klipper for the clipboard; and uinput/Xwayland
+  for the paste keystroke.
 - whisper.cpp built with the Vulkan backend and installed where `pkg-config`
   can find it (`whisper.pc`).
 - ggml models (`ggml-large-v3.bin`, `ggml-silero-v5.1.2.bin` for VAD). vole

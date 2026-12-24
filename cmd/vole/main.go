@@ -29,6 +29,7 @@ import (
 	"github.com/almaz-uno/vole/internal/inject"
 	"github.com/almaz-uno/vole/internal/models"
 	"github.com/almaz-uno/vole/internal/overlay"
+	"github.com/almaz-uno/vole/internal/platform"
 	"github.com/almaz-uno/vole/internal/whisper"
 )
 
@@ -182,7 +183,21 @@ func cmdTranscribe(args []string) {
 
 // cmdOverlayTest exercises the overlay in isolation, without recording or transcription.
 func cmdOverlayTest() {
-	ov, err := overlay.New()
+	cfg := config.Load()
+	var (
+		ov  *overlay.Overlay
+		err error
+	)
+	opts := overlay.Options{
+		ShowTranscript: cfg.Overlay.Transcript,
+		MaxWidth:       cfg.Overlay.MaxWidth,
+		MaxLines:       cfg.Overlay.MaxLines,
+	}
+	if platform.Detect(platform.Backend(cfg.Backend)) == platform.BackendWayland {
+		ov, err = overlay.NewWayland(opts)
+	} else {
+		ov, err = overlay.NewWithOptions(opts)
+	}
 	if err != nil {
 		fatal(err)
 	}
@@ -195,9 +210,9 @@ func cmdOverlayTest() {
 	}
 	ov.Show("RU")
 	start := time.Now()
-	for time.Since(start) < 6*time.Second {
+	for time.Since(start) < 7*time.Second {
 		t := time.Since(start).Seconds()
-		if t < 4.2 {
+		if t < 4.0 {
 			ov.SetLevel(0.02 + 0.13*(0.5+0.5*math.Sin(t*6))) // simulated speech level
 			n := int(t / 0.2)
 			if n > len(words) {
@@ -206,7 +221,7 @@ func cmdOverlayTest() {
 			if n > 0 {
 				ov.SetTranscript(strings.Join(words[:n], " "), "")
 			}
-		} else if t < 4.8 {
+		} else if t < 5.0 {
 			ov.SetLevel(0)
 			ov.SetMode(overlay.ModeProcessing)
 		} else {

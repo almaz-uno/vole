@@ -4,7 +4,7 @@
 # Input/output backend:
 #   auto     (default) Wayland if WAYLAND_DISPLAY / XDG_SESSION_TYPE=wayland, else X11
 #   x11      XGrabKey hotkey + floating overlay
-#   wayland  GlobalShortcuts portal + tray only
+#   wayland  GlobalShortcuts portal + zwlr_layer_shell_v1 overlay (tray fallback)
 # Override with the VOLE_BACKEND env var.
 backend: auto
 

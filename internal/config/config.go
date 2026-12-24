@@ -36,7 +36,7 @@ type AudioCPPConfig struct {
 	Threads         int    `yaml:"threads"`           // CPU threads (default 6)
 }
 
-// OverlayConfig configures the X11 floating indicator overlay.
+// OverlayConfig configures the floating indicator overlay (X11 and Wayland).
 type OverlayConfig struct {
 	Transcript bool `yaml:"transcript"` // show live transcript below the indicator pill (default true)
 	MaxWidth   int  `yaml:"max_width"`  // maximum transcript card width in pixels (default 640)

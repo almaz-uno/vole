@@ -3,8 +3,8 @@
 //
 //   - X11: XGrabKey hotkey, xdotool injection, ARGB override-redirect overlay
 //     (internal/{hotkey,inject,overlay}).
-//   - Wayland: GlobalShortcuts desktop portal, ydotool/wtype/wl-clipboard
-//     injection, tray-only indicator (internal/wayland).
+//   - Wayland: GlobalShortcuts desktop portal, clipboard-paste injection,
+//     zwlr_layer_shell_v1 overlay (with Nop fallback when unsupported).
 //
 // internal/daemon depends only on the interfaces here; it picks a backend at
 // runtime via Detect.

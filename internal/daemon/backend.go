@@ -31,17 +31,21 @@ func (d *Daemon) setupIO(backend platform.Backend) {
 		d.inj = inject.New()
 	}
 
-	if backend == platform.BackendWayland {
-		// Tray-only first cut: the SNI tray already shows state and is
-		// Wayland-native; a layer-shell overlay can replace Nop later.
-		d.ind = platform.Nop{}
-		return
-	}
-	if ov, err := overlay.NewWithOptions(overlay.Options{
+	ovOpts := overlay.Options{
 		ShowTranscript: d.cfg.Overlay.Transcript,
 		MaxWidth:       d.cfg.Overlay.MaxWidth,
 		MaxLines:       d.cfg.Overlay.MaxLines,
-	}); err != nil {
+	}
+	var (
+		ov  *overlay.Overlay
+		err error
+	)
+	if backend == platform.BackendWayland {
+		ov, err = overlay.NewWayland(ovOpts)
+	} else {
+		ov, err = overlay.NewWithOptions(ovOpts)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "vole daemon: overlay unavailable:", err)
 		d.ind = platform.Nop{}
 	} else {

@@ -38,18 +38,11 @@ All three of vole's X11 mechanisms need Wayland-specific handling.
   keymap. → replaced by clipboard-paste (layout-independent).
 
 | Overlay
-| *Breaks (cosmetic).* `internal/overlay` maps an override-redirect ARGB window
-  near the cursor. Wayland exposes no global cursor position and no free
-  placement above native windows. → dropped to tray-only on Wayland; the SNI
-  tray reflects state. A layer-shell overlay anchored to a screen edge is a
-  possible future addition.
-
-| Overlay
-| *Breaks (cosmetic).* `internal/overlay` maps an override-redirect ARGB window
-  near the cursor. Wayland exposes no global cursor position and no free
-  placement above native windows. → dropped to tray-only on Wayland; the SNI
-  tray reflects state. A layer-shell overlay anchored to a screen edge is a
-  possible future addition.
+| *Native layer-shell.* `internal/overlay` renders the same top-centered ARGB
+  pill, animated processing/post-processing dots, and live transcript card via
+  `zwlr_layer_shell_v1` + `wl_shm` (click-through, non-focusable, `exclusive_zone=-1`).
+  On compositors without `zwlr_layer_shell_v1` (e.g. GNOME Mutter), vole falls
+  back cleanly to `platform.Nop{}` (tray-only).
 |===
 
 The inference core (`internal/whisper`, Vulkan backend) is unaffected — RADV
@@ -64,9 +57,10 @@ PTT needs *both* a press (start) and a release (stop). The
 `Activated` / `Deactivated`, which map naturally to PTT press/release. vole talks
 to it over DBus (`github.com/godbus/dbus/v5`).
 
-Implementation (`internal/wayland/hotkey.go`): `CreateSession` →
-`BindShortcuts` → listen for `Activated`/`Deactivated`, using the Request/Response
-portal pattern with per-request `handle_token`s. `CreateSession` is bounded by a
+Implementation (`internal/wayland/hotkey.go`): `org.freedesktop.host.portal.Registry.Register("vole", {})`
+(best-effort, required by `xdg-desktop-portal` >= 1.20 for unsandboxed processes) →
+`CreateSession` → `BindShortcuts` → listen for `Activated`/`Deactivated`, using
+the Request/Response portal pattern with per-request `handle_token`s. `CreateSession` is bounded by a
 short timeout (so a portal that lacks GlobalShortcuts degrades to tray-only).
 `BindShortcuts` is *interactive* on KDE — `xdg-desktop-portal-kde` pops a consent
 dialog ("allow this app to register global shortcuts") and only answers the

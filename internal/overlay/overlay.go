@@ -1,11 +1,12 @@
 // Package overlay is a floating indicator centered near the top of the screen:
-// a borderless ARGB32 override-redirect window (transparency via the compositor)
-// that draws a rounded panel with a status icon, a VU meter, and a language
-// label while recording. After a tray-click dictation it also shows a brief,
-// fading "copied to clipboard" toast in the same place.
+// a rounded translucent panel with a status icon, a VU meter (or an animated
+// ellipsis during transcribing/post-processing), a language label, and an
+// optional live transcript card below it. After a tray-click dictation it also
+// shows a brief, fading "copied to clipboard" toast in the same place.
 //
-// All rendering goes into an image.NRGBA and is blitted to the window via PutImage.
-// The X11 connection is not thread-safe, so all requests run from the loop goroutine.
+// Rendering goes into an image.NRGBA converted to premultiplied BGRA and is
+// presented through a backend surface (X11 override-redirect window or Wayland
+// zwlr_layer_shell_v1 surface). All surface calls run on the loop goroutine.
 package overlay
 
 import (
@@ -20,9 +21,6 @@ import (
 	"unicode"
 
 	"github.com/almaz-uno/vole/internal/platform"
-	"github.com/jezek/xgb"
-	"github.com/jezek/xgb/randr"
-	"github.com/jezek/xgb/xproto"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/opentype"
 	"golang.org/x/image/math/fixed"
@@ -56,14 +54,21 @@ const (
 	framePeriod = 33 * time.Millisecond
 
 	// Transcript card shown below the indicator pill when live text is present.
-	cardGap          = 6         // transparent vertical gap between the pill and the card
-	cardPadX         = 14        // horizontal padding inside the transcript card
-	cardPadY         = 9         // vertical padding inside the transcript card
-	cardMinW         = 260       // minimum card width once text appears
-	defaultMaxW      = 640       // default maximum card width (clamped to monitorW - 80)
-	defaultMaxLine   = 3         // default maximum visible lines in the transcript card
-	monitorMargin    = 80        // keep at least this much horizontal margin on the monitor
-	maxPutImageBytes = 128 << 10 // keep each PutImage request well below X11's 256 KiB uint16 length cap
+	cardGap        = 6   // transparent vertical gap between the pill and the card
+	cardPadX       = 14  // horizontal padding inside the transcript card
+	cardPadY       = 9   // vertical padding inside the transcript card
+	cardMinW       = 260 // minimum card width once text appears
+	defaultMaxW    = 640 // default maximum card width (clamped to monitorW - 80)
+	defaultMaxLine = 3   // default maximum visible lines in the transcript card
+	monitorMargin  = 80  // keep at least this much horizontal margin on the monitor
+
+	// Activity dots shown in place of the VU meter during processing and
+	// post-processing.
+	activityDotCount   = 3
+	activityDotSpacing = 16
+	activityCycleSec   = 1.05
+	activityStagger    = 0.18
+	activityPulseSpan  = 0.55
 )
 
 // Options configures optional overlay behavior. Zero values use defaults.
@@ -78,6 +83,7 @@ var (
 	colRec     = color.NRGBA{229, 57, 53, 255}
 	colProc    = color.NRGBA{255, 179, 0, 255}
 	colPost    = color.NRGBA{33, 150, 243, 255} // blue — post-processing hook
+	colDotIdle = color.NRGBA{82, 86, 112, 255}  // resting dot color during activity animation
 	colText    = color.NRGBA{239, 240, 241, 255}
 	colPending = color.NRGBA{166, 173, 200, 255} // muted — mutable streaming tail
 	colOK      = color.NRGBA{76, 175, 80, 255}   // green check mark for the toast
@@ -97,19 +103,32 @@ var (
 	}
 )
 
-// Overlay is the managed indicator. Created with New or NewWithOptions,
-// released with Close.
+// surface abstracts the display window backing an Overlay (X11 override-redirect
+// window or Wayland zwlr_layer_shell_v1 surface). All methods are invoked
+// exclusively from Overlay's loop goroutine.
+type surface interface {
+	// Show maps the surface at size (w, h) and returns the active monitor width
+	// in logical pixels (<=0 if unknown).
+	Show(w, h int) (monW int, err error)
+	// MonitorWidth returns the latest known width of the output showing the
+	// surface (<=0 if unknown).
+	MonitorWidth() int
+	// Present blits premultiplied BGRA pixels of size (w, h) onto the mapped
+	// surface. When resized is true, the surface is resized (keeping its
+	// top-center anchor) before or atomically with displaying the frame.
+	Present(bgra []byte, w, h int, resized bool) error
+	// Hide unmaps the surface and releases per-show display resources.
+	Hide()
+	// Close destroys all display resources and closes the display connection.
+	Close()
+}
+
+// Overlay is the managed indicator. Created with New, NewWithOptions, or
+// NewWayland, and released with Close.
 type Overlay struct {
-	conn             *xgb.Conn
-	win              xproto.Window
-	gc               xproto.Gcontext
-	root             xproto.Window
-	depth            byte
-	face             font.Face
-	faceSmall        font.Face
-	screenW, screenH int
-	hasRandr         bool // RandR available → center on the monitor under the cursor
-	maxPutBytes      int  // per-strip PutImage cap clamped to X11 server MaximumRequestLength
+	surf      surface
+	face      font.Face
+	faceSmall font.Face
 
 	showTranscript bool
 	maxCardW       int
@@ -119,13 +138,15 @@ type Overlay struct {
 	img          *image.NRGBA
 	buf          []byte
 	mapped       bool
-	monX, monY   int
 	monW         int
 	peakW, peakH int // monotonic high-water size for the current dictation
 	curLines     []styledLine
+	presentErr   bool // suppress repeated Present error logs
 
 	mu        sync.Mutex
+	visGen    uint64 // monotonic visibility generation; guards posted Show/Hide/Toast closures
 	mode      Mode
+	modeAt    time.Time
 	lang      string
 	level     float64
 	progress  float64 // download progress [0,1]
@@ -142,54 +163,7 @@ type Overlay struct {
 	closeOnce sync.Once
 }
 
-// New connects to the X server and creates a hidden ARGB indicator window with
-// default options (transcript preview enabled).
-func New() (*Overlay, error) {
-	return NewWithOptions(Options{ShowTranscript: true})
-}
-
-// NewWithOptions connects to the X server and creates a hidden ARGB indicator
-// window configured by opts.
-func NewWithOptions(opts Options) (*Overlay, error) {
-	conn, err := xgb.NewConn()
-	if err != nil {
-		return nil, err
-	}
-	setup := xproto.Setup(conn)
-	screen := setup.DefaultScreen(conn)
-
-	// 32-bit visual for true transparency; otherwise fall back to root
-	var vis xproto.Visualid
-	var depth byte
-	for _, d := range screen.AllowedDepths {
-		if d.Depth == 32 && len(d.Visuals) > 0 {
-			vis = d.Visuals[0].VisualId
-			depth = 32
-			break
-		}
-	}
-	if depth == 0 {
-		vis = screen.RootVisual
-		depth = screen.RootDepth
-	}
-
-	cmap, _ := xproto.NewColormapId(conn)
-	xproto.CreateColormap(conn, xproto.ColormapAllocNone, cmap, screen.Root, vis)
-
-	win, _ := xproto.NewWindowId(conn)
-	mask := uint32(xproto.CwBackPixel | xproto.CwBorderPixel |
-		xproto.CwOverrideRedirect | xproto.CwColormap)
-	vals := []uint32{0, 0, 1, uint32(cmap)} // transparent background, no border, override, colormap
-	if err := xproto.CreateWindowChecked(conn, depth, win, screen.Root,
-		0, 0, winW, winH, 0, xproto.WindowClassInputOutput, vis,
-		mask, vals).Check(); err != nil {
-		conn.Close()
-		return nil, err
-	}
-
-	gc, _ := xproto.NewGcontextId(conn)
-	xproto.CreateGC(conn, gc, xproto.Drawable(win), 0, nil)
-
+func newOverlay(surf surface, opts Options) *Overlay {
 	maxW := opts.MaxWidth
 	if maxW <= 0 {
 		maxW = defaultMaxW
@@ -198,18 +172,9 @@ func NewWithOptions(opts Options) (*Overlay, error) {
 	if maxLn <= 0 {
 		maxLn = defaultMaxLine
 	}
-
-	maxPut := maxPutImageBytes
-	if srvMax := int(setup.MaximumRequestLength)*4 - 24; srvMax > 0 && srvMax < maxPut {
-		maxPut = srvMax
-	}
-
 	o := &Overlay{
-		conn: conn, win: win, gc: gc, root: screen.Root, depth: depth,
-		screenW: int(screen.WidthInPixels), screenH: int(screen.HeightInPixels),
-		monW:           int(screen.WidthInPixels),
-		hasRandr:       randr.Init(conn) == nil, // for per-monitor centering on a multi-head X screen
-		maxPutBytes:    maxPut,
+		surf:           surf,
+		monW:           surf.MonitorWidth(),
 		showTranscript: opts.ShowTranscript,
 		maxCardW:       maxW,
 		maxLines:       maxLn,
@@ -221,7 +186,7 @@ func NewWithOptions(opts Options) (*Overlay, error) {
 	}
 	o.loadFont()
 	go o.loop()
-	return o, nil
+	return o
 }
 
 func (o *Overlay) loadFont() {
@@ -256,9 +221,7 @@ func (o *Overlay) loop() {
 	tick := time.NewTicker(framePeriod)
 	defer func() {
 		tick.Stop()
-		// All X11 calls stay on this goroutine (X11/xgb is not thread-safe).
-		xproto.DestroyWindow(o.conn, o.win)
-		o.conn.Close()
+		o.surf.Close()
 		close(o.done)
 	}()
 	for {
@@ -274,6 +237,7 @@ func (o *Overlay) loop() {
 			expired := mode == ModeToast && time.Since(at) >= toastDur
 			if expired {
 				o.mode = ModeHidden
+				o.visGen++
 			}
 			o.mu.Unlock()
 			switch {
@@ -281,7 +245,7 @@ func (o *Overlay) loop() {
 				o.mapped = false
 				o.peakW, o.peakH = 0, 0
 				o.curLines = nil
-				xproto.UnmapWindow(o.conn, o.win)
+				o.surf.Hide()
 			case mode == ModeHidden:
 				// nothing to draw
 			default:
@@ -303,7 +267,10 @@ func (o *Overlay) post(fn func()) {
 // Show displays the indicator (centered-top) in recording mode.
 func (o *Overlay) Show(lang string) {
 	o.mu.Lock()
+	o.visGen++
+	gen := o.visGen
 	o.mode = ModeRecording
+	o.modeAt = time.Now()
 	o.lang = lang
 	o.level = 0
 	o.confirmed = ""
@@ -312,7 +279,7 @@ func (o *Overlay) Show(lang string) {
 	o.mu.Unlock()
 	o.post(func() {
 		o.mu.Lock()
-		if o.mode == ModeHidden || o.mode == ModeToast || o.mode == ModeDownloading {
+		if o.visGen != gen {
 			o.mu.Unlock()
 			return
 		}
@@ -327,7 +294,7 @@ func (o *Overlay) Show(lang string) {
 }
 
 // SetTranscript updates the live transcript displayed below the indicator pill.
-// Non-blocking: the loop goroutine re-lays out and resizes the window on its
+// Non-blocking: the loop goroutine re-lays out and resizes the surface on its
 // next tick so high-frequency streaming updates cannot stall the caller.
 func (o *Overlay) SetTranscript(confirmed, pending string) {
 	if !o.showTranscript {
@@ -359,7 +326,10 @@ func (o *Overlay) SetLang(lang string) {
 // ShowDownload displays the indicator in download mode with the given label.
 func (o *Overlay) ShowDownload(label string) {
 	o.mu.Lock()
+	o.visGen++
+	gen := o.visGen
 	o.mode = ModeDownloading
+	o.modeAt = time.Now()
 	o.label = label
 	o.progress = 0
 	o.confirmed = ""
@@ -368,7 +338,7 @@ func (o *Overlay) ShowDownload(label string) {
 	o.mu.Unlock()
 	o.post(func() {
 		o.mu.Lock()
-		active := o.mode == ModeDownloading
+		active := o.visGen == gen
 		o.mu.Unlock()
 		if !active {
 			return
@@ -386,10 +356,13 @@ func (o *Overlay) SetProgress(frac float64) {
 	o.mu.Unlock()
 }
 
-// SetMode switches the mode (for example, to transcribing).
+// SetMode switches the mode (for example, to transcribing or post-processing).
 func (o *Overlay) SetMode(m Mode) {
 	o.mu.Lock()
-	o.mode = m
+	if o.mode != m {
+		o.mode = m
+		o.modeAt = time.Now()
+	}
 	o.mu.Unlock()
 }
 
@@ -398,7 +371,10 @@ func (o *Overlay) SetMode(m Mode) {
 func (o *Overlay) Toast(text string) {
 	now := time.Now()
 	o.mu.Lock()
+	o.visGen++
+	gen := o.visGen
 	o.mode = ModeToast
+	o.modeAt = now
 	o.toastText = text
 	o.toastAt = now
 	o.confirmed = ""
@@ -407,7 +383,7 @@ func (o *Overlay) Toast(text string) {
 	o.mu.Unlock()
 	o.post(func() {
 		o.mu.Lock()
-		active := o.mode == ModeToast && o.toastAt.Equal(now)
+		active := o.visGen == gen
 		o.mu.Unlock()
 		if !active {
 			return
@@ -422,21 +398,29 @@ func (o *Overlay) Toast(text string) {
 // Hide hides the indicator.
 func (o *Overlay) Hide() {
 	o.mu.Lock()
+	o.visGen++
+	gen := o.visGen
 	o.mode = ModeHidden
 	o.confirmed = ""
 	o.pending = ""
 	o.txDirty = false
 	o.mu.Unlock()
 	o.post(func() {
+		o.mu.Lock()
+		active := o.visGen == gen
+		o.mu.Unlock()
+		if !active {
+			return
+		}
 		o.mapped = false
 		o.peakW, o.peakH = 0, 0
 		o.curLines = nil
-		xproto.UnmapWindow(o.conn, o.win)
+		o.surf.Hide()
 	})
 }
 
-// Close shuts down the loop goroutine (which destroys the X11 window and closes
-// the connection on its own thread) and waits until cleanup finishes.
+// Close shuts down the loop goroutine (which destroys the surface and closes
+// the display connection on its own thread) and waits until cleanup finishes.
 func (o *Overlay) Close() {
 	o.closeOnce.Do(func() {
 		close(o.quit)
@@ -444,67 +428,22 @@ func (o *Overlay) Close() {
 	})
 }
 
-// show resizes the backing image/window to w×h, centers it near the top of the
-// monitor under the pointer, maps it above other windows, and draws the current
-// state. Runs on the loop goroutine (it touches conn and img/buf).
+// show resizes the backing image, maps the surface at w×h, and draws the
+// current state. Runs on the loop goroutine.
 func (o *Overlay) show(w, h int) {
-	o.monX, o.monY, o.monW, _ = o.currentMonitor()
-	o.resizeAndCenter(w, h)
-	xproto.MapWindow(o.conn, o.win)
-	xproto.ConfigureWindow(o.conn, o.win,
-		xproto.ConfigWindowStackMode, []uint32{xproto.StackModeAbove})
+	o.resizeBuf(w, h)
+	monW, err := o.surf.Show(w, h)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "[vole] overlay show:", err)
+		o.mapped = false
+		return
+	}
+	if monW > 0 {
+		o.monW = monW
+	}
+	o.presentErr = false
 	o.mapped = true
 	o.draw()
-}
-
-// resizeAndCenter updates the backing buffer and repositions the window centered
-// on the active monitor. Keeps the top-center anchor invariant so the indicator
-// pill does not shift horizontally as the transcript card widens below it.
-func (o *Overlay) resizeAndCenter(w, h int) {
-	o.resizeBuf(w, h)
-	x := o.monX + (o.monW-w)/2
-	if x < o.monX {
-		x = o.monX
-	}
-	y := o.monY + topMargin
-	xproto.ConfigureWindow(o.conn, o.win,
-		xproto.ConfigWindowX|xproto.ConfigWindowY|xproto.ConfigWindowWidth|xproto.ConfigWindowHeight,
-		[]uint32{uint32(x), uint32(y), uint32(w), uint32(h)})
-}
-
-// currentMonitor returns the geometry of the monitor under the mouse pointer —
-// the X "screen" can span several physical monitors, so centering on its full
-// width lands the overlay on the seam between them. Falls back to the primary
-// monitor, then to the whole virtual screen.
-func (o *Overlay) currentMonitor() (x, y, w, h int) {
-	x, y, w, h = 0, 0, o.screenW, o.screenH
-	if !o.hasRandr {
-		return
-	}
-	rep, err := randr.GetMonitors(o.conn, o.root, true).Reply()
-	if err != nil || len(rep.Monitors) == 0 {
-		return
-	}
-	px, py := -1, -1
-	if p, err := xproto.QueryPointer(o.conn, o.root).Reply(); err == nil {
-		px, py = int(p.RootX), int(p.RootY)
-	}
-	var primary *randr.MonitorInfo
-	for i := range rep.Monitors {
-		m := &rep.Monitors[i]
-		if int(m.X) <= px && px < int(m.X)+int(m.Width) &&
-			int(m.Y) <= py && py < int(m.Y)+int(m.Height) {
-			return int(m.X), int(m.Y), int(m.Width), int(m.Height)
-		}
-		if m.Primary {
-			primary = m
-		}
-	}
-	if primary != nil {
-		return int(primary.X), int(primary.Y), int(primary.Width), int(primary.Height)
-	}
-	m := &rep.Monitors[0]
-	return int(m.X), int(m.Y), int(m.Width), int(m.Height)
 }
 
 // resizeBuf reallocates the backing image/buffer when the panel size changes.
@@ -531,7 +470,7 @@ func (o *Overlay) draw() {
 		return
 	}
 	o.mu.Lock()
-	mode, lang, level, progress, label := o.mode, o.lang, o.level, o.progress, o.label
+	mode, modeAt, lang, level, progress, label := o.mode, o.modeAt, o.lang, o.level, o.progress, o.label
 	toastText, toastAt := o.toastText, o.toastAt
 	confirmed, pending, txDirty := o.confirmed, o.pending, o.txDirty
 	if txDirty {
@@ -552,7 +491,8 @@ func (o *Overlay) draw() {
 		resizeTarget = [2]int{winW, winH}
 	}
 
-	if resizeTarget[0] > 0 && resizeTarget[1] > 0 {
+	resized := resizeTarget[0] > 0 && resizeTarget[1] > 0
+	if resized {
 		o.resizeBuf(resizeTarget[0], resizeTarget[1])
 	}
 
@@ -581,7 +521,7 @@ func (o *Overlay) draw() {
 			pillX = 0
 		}
 		fillRoundRect(o.img, pillX, 0, winW, winH, radius, colBG)
-		o.drawRecording(pillX, lang, level, mode)
+		o.drawRecording(pillX, lang, level, mode, time.Since(modeAt))
 		if len(o.curLines) > 0 && h > winH+cardGap {
 			cardY := winH + cardGap
 			cardH := h - cardY
@@ -590,26 +530,16 @@ func (o *Overlay) draw() {
 		}
 	}
 
-	// Render + premultiply BEFORE ConfigureWindow so the resize and the
-	// PutImage strips arrive back-to-back with minimal blank flicker.
+	// Render + premultiply before presenting so resize and blit happen cleanly.
 	o.prepareBuf()
-	if resizeTarget[0] > 0 && resizeTarget[1] > 0 {
-		o.configureCentered(resizeTarget[0], resizeTarget[1])
+	if err := o.surf.Present(o.buf, w, h, resized); err != nil {
+		if !o.presentErr {
+			fmt.Fprintln(os.Stderr, "[vole] overlay present:", err)
+			o.presentErr = true
+		}
+	} else {
+		o.presentErr = false
 	}
-	o.flushPrepared()
-}
-
-// configureCentered repositions and resizes the X11 window without reallocating
-// o.img/o.buf (used by draw after rendering into the resized buffer).
-func (o *Overlay) configureCentered(w, h int) {
-	x := o.monX + (o.monW-w)/2
-	if x < o.monX {
-		x = o.monX
-	}
-	y := o.monY + topMargin
-	xproto.ConfigureWindow(o.conn, o.win,
-		xproto.ConfigWindowX|xproto.ConfigWindowY|xproto.ConfigWindowWidth|xproto.ConfigWindowHeight,
-		[]uint32{uint32(x), uint32(y), uint32(w), uint32(h)})
 }
 
 // relayoutTranscript wraps confirmed+pending into visible lines and returns a
@@ -630,6 +560,9 @@ func (o *Overlay) relayoutTranscript(confirmed, pending string) [2]int {
 		return [2]int{}
 	}
 
+	if mw := o.surf.MonitorWidth(); mw > 0 {
+		o.monW = mw
+	}
 	effMaxW := o.maxCardW
 	if o.monW > 0 {
 		limit := o.monW - monitorMargin
@@ -686,34 +619,51 @@ func (o *Overlay) relayoutTranscript(confirmed, pending string) [2]int {
 	return [2]int{}
 }
 
-// drawRecording renders the status icon, the VU meter, and the language label
-// inside the indicator pill starting at pillX.
-func (o *Overlay) drawRecording(pillX int, lang string, level float64, mode Mode) {
+// drawRecording renders the status icon, either the live VU meter (recording)
+// or an animated 3-dot ellipsis (processing/post-processing), and the language
+// label inside the indicator pill starting at pillX.
+func (o *Overlay) drawRecording(pillX int, lang string, level float64, mode Mode, elapsed time.Duration) {
 	// status icon on the left
 	icon := colRec
-	if mode == ModeProcessing {
+	iconR := 7.5
+	switch mode {
+	case ModeProcessing:
 		icon = colProc
-	} else if mode == ModePostProcessing {
+		iconR = 7.1 + 0.5*math.Sin(elapsed.Seconds()*4.0)
+	case ModePostProcessing:
 		icon = colPost
+		iconR = 7.1 + 0.5*math.Sin(elapsed.Seconds()*4.0)
 	}
-	fillCircle(o.img, pillX+25, winH/2, 7.5, icon)
+	fillCircleF(o.img, float64(pillX+25), float64(winH)/2, iconR, icon)
 
-	// VU meter
-	filled := int(clamp(level*levelGain, 0, 1) * vuSegments)
-	const vx, vy, segW, segH, gap = 42, 17, 6, 12, 2
-	for i := 0; i < vuSegments; i++ {
-		c := colVUoff
-		if i < filled {
-			switch {
-			case i >= vuSegments-2:
-				c = colVUhi
-			case i >= vuSegments-5:
-				c = colVUmid
-			default:
-				c = colVUlo
-			}
+	if mode == ModeProcessing || mode == ModePostProcessing {
+		// Animated 3-dot ellipsis centered in the middle slot (x = 42..136).
+		const centerX = 89.0
+		const centerY = float64(winH) / 2
+		startX := centerX - float64(activityDotCount-1)*activityDotSpacing/2
+		for i := 0; i < activityDotCount; i++ {
+			dy, r, intensity := activityDotState(elapsed, i)
+			c := lerpColor(colDotIdle, icon, intensity)
+			fillCircleF(o.img, float64(pillX)+startX+float64(i*activityDotSpacing), centerY+dy, r, c)
 		}
-		fillRoundRect(o.img, pillX+vx+i*(segW+gap), vy, segW, segH, 1.5, c)
+	} else {
+		// Live VU meter during recording.
+		filled := int(clamp(level*levelGain, 0, 1) * vuSegments)
+		const vx, vy, segW, segH, gap = 42, 17, 6, 12, 2
+		for i := 0; i < vuSegments; i++ {
+			c := colVUoff
+			if i < filled {
+				switch {
+				case i >= vuSegments-2:
+					c = colVUhi
+				case i >= vuSegments-5:
+					c = colVUmid
+				default:
+					c = colVUlo
+				}
+			}
+			fillRoundRect(o.img, pillX+vx+i*(segW+gap), vy, segW, segH, 1.5, c)
+		}
 	}
 
 	// language label
@@ -723,6 +673,36 @@ func (o *Overlay) drawRecording(pillX int, lang string, level float64, mode Mode
 			Dot: fixed.P(pillX+146, 30),
 		}
 		d.DrawString(strings.ToUpper(lang))
+	}
+}
+
+// activityDotState returns the vertical offset (px), radius (px), and color
+// blend intensity [0,1] for dot idx in the processing/post-processing ellipsis.
+func activityDotState(elapsed time.Duration, idx int) (dy, r, intensity float64) {
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	u := math.Mod(elapsed.Seconds()/activityCycleSec-float64(idx)*activityStagger, 1.0)
+	if u < 0 {
+		u += 1.0
+	}
+	var pulse float64
+	if u < activityPulseSpan {
+		pulse = math.Sin(math.Pi * u / activityPulseSpan)
+	}
+	return -2.5 * pulse, 3.1 + 1.3*pulse, pulse
+}
+
+func lerpColor(a, b color.NRGBA, t float64) color.NRGBA {
+	t = clamp(t, 0, 1)
+	mix := func(x, y uint8) uint8 {
+		return uint8(math.Round(float64(x) + (float64(y)-float64(x))*t))
+	}
+	return color.NRGBA{
+		R: mix(a.R, b.R),
+		G: mix(a.G, b.G),
+		B: mix(a.B, b.B),
+		A: mix(a.A, b.A),
 	}
 }
 
@@ -1066,6 +1046,8 @@ func ellipsize(face font.Face, s string, maxW int) string {
 }
 
 // prepareBuf converts o.img (NRGBA) into premultiplied BGRA in o.buf.
+// Both X11 32-bit ZPixmap and Wayland WL_SHM_FORMAT_ARGB8888 (little-endian)
+// expect premultiplied BGRA bytes.
 func (o *Overlay) prepareBuf() {
 	src := o.img.Pix
 	for i := 0; i < len(src); i += 4 {
@@ -1075,49 +1057,6 @@ func (o *Overlay) prepareBuf() {
 		o.buf[i+2] = byte(r * a / 255) // R
 		o.buf[i+3] = byte(a)           // A
 	}
-}
-
-// flushPrepared sends o.buf to the X11 window in horizontal strips. xgb's
-// xproto.PutImage encodes request length in a uint16 (max 256 KiB without
-// BIG-REQUESTS), so splitting prevents wire-length overflow on wide cards.
-func (o *Overlay) flushPrepared() {
-	w, h := o.img.Rect.Dx(), o.img.Rect.Dy()
-	stride := w * 4
-	capBytes := o.maxPutBytes
-	if capBytes <= 0 {
-		capBytes = maxPutImageBytes
-	}
-	for _, st := range putImageStrips(w, h, capBytes) {
-		data := o.buf[st.y*stride : (st.y+st.h)*stride]
-		xproto.PutImage(o.conn, xproto.ImageFormatZPixmap, xproto.Drawable(o.win), o.gc,
-			uint16(w), uint16(st.h), 0, int16(st.y), 0, o.depth, data)
-	}
-}
-
-type imageStrip struct {
-	y, h int
-}
-
-// putImageStrips partitions an h-row image of width w (4 Bpp) into horizontal
-// strips whose payload fits within maxBytes.
-func putImageStrips(w, h, maxBytes int) []imageStrip {
-	if w <= 0 || h <= 0 {
-		return nil
-	}
-	stride := w * 4
-	rowsPerStrip := maxBytes / stride
-	if rowsPerStrip < 1 {
-		rowsPerStrip = 1
-	}
-	var out []imageStrip
-	for y := 0; y < h; y += rowsPerStrip {
-		sh := rowsPerStrip
-		if y+sh > h {
-			sh = h - y
-		}
-		out = append(out, imageStrip{y: y, h: sh})
-	}
-	return out
 }
 
 // --- drawing primitives with edge antialiasing ---
@@ -1183,11 +1122,15 @@ func fillRoundRect(img *image.NRGBA, x, y, w, h int, r float64, c color.NRGBA) {
 	}
 }
 
-// fillCircle draws a filled circle (AA along the edge).
+// fillCircle draws a filled circle (AA along the edge) at integer coordinates.
 func fillCircle(img *image.NRGBA, cx, cy int, r float64, c color.NRGBA) {
-	x0, y0 := cx-int(r)-1, cy-int(r)-1
-	x1, y1 := cx+int(r)+1, cy+int(r)+1
-	fcx, fcy := float64(cx), float64(cy)
+	fillCircleF(img, float64(cx), float64(cy), r, c)
+}
+
+// fillCircleF draws a filled circle (AA along the edge) at sub-pixel coordinates.
+func fillCircleF(img *image.NRGBA, fcx, fcy, r float64, c color.NRGBA) {
+	x0, y0 := int(math.Floor(fcx-r))-1, int(math.Floor(fcy-r))-1
+	x1, y1 := int(math.Ceil(fcx+r))+1, int(math.Ceil(fcy+r))+1
 	for j := y0; j <= y1; j++ {
 		for i := x0; i <= x1; i++ {
 			d := math.Hypot(float64(i)+0.5-fcx, float64(j)+0.5-fcy)

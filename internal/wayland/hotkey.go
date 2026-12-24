@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -54,11 +55,12 @@ type HotkeyConfig struct {
 
 // Hotkey is a push-to-talk source backed by the GlobalShortcuts portal.
 type Hotkey struct {
-	conn    *dbus.Conn
-	signals chan *dbus.Signal
-	session dbus.ObjectPath
-	cfg     HotkeyConfig
-	quit    chan struct{}
+	conn      *dbus.Conn
+	signals   chan *dbus.Signal
+	session   dbus.ObjectPath
+	cfg       HotkeyConfig
+	quit      chan struct{}
+	closeOnce sync.Once
 }
 
 var _ platform.Hotkey = (*Hotkey)(nil)
@@ -166,18 +168,17 @@ func (h *Hotkey) Listen(onStart, onLang, onStop func(lang string)) {
 	}
 }
 
-// Close ends the portal session and the private bus connection.
+// Close ends the portal session and the private bus connection. Safe to call
+// multiple times or concurrently.
 func (h *Hotkey) Close() {
-	select {
-	case <-h.quit:
-	default:
+	h.closeOnce.Do(func() {
 		close(h.quit)
-	}
-	if h.session != "" {
-		h.conn.Object(portalBus, h.session).Call(sessionIface+".Close", 0)
-		h.session = ""
-	}
-	h.conn.Close()
+		if h.session != "" {
+			h.conn.Object(portalBus, h.session).Call(sessionIface+".Close", 0)
+			h.session = ""
+		}
+		h.conn.Close()
+	})
 }
 
 func (h *Hotkey) langFor(id string) string {

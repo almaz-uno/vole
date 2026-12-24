@@ -48,12 +48,14 @@ language server resolves the cgo package.
   `Mode`, and `Detect` (auto-select from `WAYLAND_DISPLAY` / `XDG_SESSION_TYPE`).
 - `inject` — types text via `xdotool` (both backends; on Wayland it reaches
   native windows through Xwayland's XTEST bridge and types Unicode layout-independently).
-- `overlay` (X11) — borderless ARGB window centered near the top of the active monitor
-  (status dot + VU meter + optional live transcript card below, flushed in X11 PutImage
-  strips <=128 KiB).
+- `overlay` — floating translucent indicator centered near the top of the active monitor
+  (status dot, VU meter or animated activity dots during processing/post-processing,
+  optional live transcript card below, toast/download modes): X11 override-redirect
+  (`x11.go`, flushed in PutImage strips <=128 KiB) and Wayland `zwlr_layer_shell_v1` +
+  `wl_shm` (`wayland.go`, `wl_wire.go`, falling back to `platform.Nop` if unsupported).
 - `hotkey` (X11) — global PTT via `XGrabKey` (reliable release, live Shift = language switch).
-- `wayland` — Wayland backend: PTT via the GlobalShortcuts desktop portal (DBus).
-  Injection stays on `inject` (xdotool); indicator is tray-only.
+- `wayland` — Wayland backend: PTT via the GlobalShortcuts desktop portal (DBus,
+  registering `app_id="vole"` via `org.freedesktop.host.portal.Registry`).
 - `tray` — StatusNotifier (DBus/SNI) icon: state color + `w`/`g` engine badge + toggles.
 - `config` — defaults ← `~/.config/vole/config.yaml` ← env overrides.
 
@@ -64,12 +66,10 @@ host (e.g. lxqt-panel; KDE hosts SNI natively), and the ggml models
 (`ggml-large-v3`, `ggml-silero-v5.1.2` for VAD).
 
 - **X11**: a compositor (for overlay transparency).
-- **Wayland**: a GlobalShortcuts portal (KWin 5.27+) for PTT, and Xwayland in the
-  session so `xdotool` can inject. Selected when `WAYLAND_DISPLAY` /
-  `XDG_SESSION_TYPE=wayland` unless `backend` overrides it. No injection fallback:
-  on a compositor that does not bridge XTEST to native windows (bare wlroots),
-  injection won't reach native clients. The cursor overlay is X11-only (tray
-  reflects state on Wayland); a layer-shell overlay is a future addition.
+- **Wayland**: a GlobalShortcuts portal (KWin 5.27+) for PTT, `zwlr_layer_shell_v1`
+  for the top-centered overlay (falls back to tray-only when unavailable), and
+  Xwayland/uinput in the session for paste injection. Selected when
+  `WAYLAND_DISPLAY` / `XDG_SESSION_TYPE=wayland` unless `backend` overrides it.
 
 ## Conventions
 
